@@ -3,10 +3,11 @@ from ctypes import c_bool, c_char, c_char_p, c_double, c_int, POINTER, Structure
 import math
 import os
 import platform
-import subprocess
 import sys
-
 import numpy as np
+from pathlib import Path
+import ctypes
+import platform
 from PyQt6.QtCore import QPointF, QRectF, Qt
 from PyQt6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPen, QPolygonF
 from PyQt6.QtWidgets import (
@@ -20,33 +21,59 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QSlider,
     QVBoxLayout,
-    QWidget,
-)
-
+    QWidget,)
 try:
     import sympy as sp
-
     HAS_SYMPY = True
 except ImportError:
     HAS_SYMPY = False
+# ==============================================================================
+# 0. 레포지토리 내의 C DLL 파일 로드
+# ==============================================================================
+def load_calctech_dll() -> ctypes.CDLL:
+    if platform.system() != "Windows":
+        raise OSError("CalcTechCProject.dll은 Windows 환경에서만 실행할 수 있습니다.")
 
+    repo_root = Path(__file__).resolve().parent
+
+    # 1순위: 로컬에서 직접 수정 후 새로 빌드한 DLL이 있다면 우선 사용 (개발자용)
+    # 2순위: Git으로 배포된 루트 폴더의 CalcTechCProject.dll 사용 (팀원용)
+    search_candidates = [
+        repo_root / "CalcTech_C_Project_DLL" / "x64" / "Release" / "CalcTechCProject.dll",
+        repo_root / "CalcTech_C_Project_DLL" / "x64" / "Debug" / "CalcTechCProject.dll",
+        repo_root / "CalcTech_C_Project_DLL" / "Release" / "CalcTechCProject.dll",
+        repo_root / "CalcTech_C_Project_DLL" / "Debug" / "CalcTechCProject.dll",
+        repo_root / "CalcTechCProject.dll",
+    ]
+
+    for dll_path in search_candidates:
+        if dll_path.is_file():
+            print(f"[CalcTech] 엔진 로드 완료: {dll_path}")
+            return ctypes.CDLL(str(dll_path), winmode=0)
+
+    # 예외 폴더 구조 대비 전체 재귀 탐색
+    found = next(repo_root.rglob("CalcTechCProject.dll"), None)
+    if found:
+        print(f"[CalcTech] 자동 탐색으로 엔진 로드 완료: {found}")
+        return ctypes.CDLL(str(found), winmode=0)
+
+    raise FileNotFoundError(
+        f"[CalcTech] 'CalcTechCProject.dll'을 찾을 수 없습니다.\n"
+        f"Git 저장소 최상위 폴더({repo_root})에 CalcTechCProject.dll 파일이 있는지 확인하세요."
+    )
 
 # ==============================================================================
 # 1. C 구조체 및 열거형 매핑 ("CalcTech공용두꺼비집.h" 기준)
 # ==============================================================================
 class ASTNode(Structure):
     pass
-
-
 class ScaleOption(Structure):
     _fields_ = [
+        ("scale_target", c_int), 
         ("x_unit_mode", c_int),
-        ("scale_target", c_int),
-        ("include_origin_y", c_bool),
+        ("include_origin_y", c_int), 
         ("target_ticks", c_int),
     ]
-
-
 class AScale(Structure):
     _fields_ = [
         ("x_min", c_double),
@@ -58,17 +85,14 @@ class AScale(Structure):
         ("resolved_pi_x", c_int),
         ("is_1to1_locked", c_int),
     ]
-
-
 class GraphKeyPoint(Structure):
     _fields_ = [
-        ("type", c_int),
-        ("x", c_double),
-        ("y", c_double),
-        ("label", c_char * 64),
+        ("x", c_double),              # 1번째: x 좌표
+        ("y", c_double),              # 2번째: y 좌표
+        ("type", c_int),              # 3번째: 특징점 종류 (0~6)
+        ("source_func", c_int),       # 4번째: 소속 함수 (0: f, 1: g)
+        ("label", c_char * 64),       # 5번째: 라벨 문자열
     ]
-
-
 class GAsymp(Structure):
     _fields_ = [
         ("type", c_int),
@@ -78,8 +102,6 @@ class GAsymp(Structure):
         ("final_residual", c_double),
         ("equation", c_char * 96),
     ]
-
-
 KP_TYPE_STYLES = {
     0: ("X절편", "#2ca02c", "circle"),
     1: ("Y절편", "#9467bd", "square"),
@@ -89,48 +111,14 @@ KP_TYPE_STYLES = {
     5: ("교점", "#e377c2", "star"),
     6: ("특이점(Hole)", "#7f7f7f", "hole"),
 }
-
-
 # ==============================================================================
 # 2. C 모듈(모듈 I ~ IV) 자동 컴파일 및 ctypes 바인딩 로더
 # ==============================================================================
 class CalcTechEngine:
-
-    def __init__(self, c_sources=None, lib_name=None):
-        if c_sources is None:
-            c_sources = ["모듈I.c", "모듈II.c", "모듈III.c", "모듈IV.c"]
-
-        is_win = platform.system() == "Windows"
-        if lib_name is None:
-            lib_name = "calctech.dll" if is_win else "./libcalctech.so"
-
-        if self._needs_rebuild(c_sources, lib_name):
-            self._build_shared_library(c_sources, lib_name, is_win)
-
-        self.lib = ctypes.CDLL(os.path.abspath(lib_name))
+    def __init__(self):
+        # 0번 항목에 추가한 DLL 로더 함수 호출
+        self.lib = load_calctech_dll()
         self._bind_functions()
-
-    def _needs_rebuild(self, sources, lib_name):
-        if not os.path.exists(lib_name):
-            return True
-        lib_mtime = os.path.getmtime(lib_name)
-        for s in sources:
-            if os.path.exists(s) and os.path.getmtime(s) > lib_mtime:
-                return True
-        return False
-
-    def _build_shared_library(self, sources, out_lib, is_win):
-        existing = [s for s in sources if os.path.exists(s)]
-        if not existing:
-            raise FileNotFoundError(
-                f"C 소스 파일을 찾을 수 없습니다: {sources}\n"
-                "모듈I.c ~ 모듈IV.c 및 CalcTech공용두꺼비집.h와 같은 폴더에서 실행하세요."
-            )
-        cmd = ["gcc", "-O2", "-shared", "-fPIC", *existing, "-o", out_lib]
-        if not is_win:
-            cmd.append("-lm")
-        print(f"[CalcTech] C 모듈 컴파일 실행: {' '.join(cmd)}")
-        subprocess.run(cmd, check=True)
 
     def _bind_functions(self):
         self.lib.calctech_parse_formula.argtypes = [c_char_p]
@@ -239,7 +227,18 @@ class CalcTechEngine:
             pass
 
         return vert_xs, nonvert_exprs, nonvert_types
-
+    
+    def _get_derivative_expr(self, expr_str: str) -> str:
+        if not HAS_SYMPY:
+            return "f'(x) [수치 도함수]"
+        try:
+            x = sp.Symbol("x", real=True)
+            sym_expr = sp.sympify(expr_str.replace("^", "**"))
+            deriv_expr = sp.simplify(sp.diff(sym_expr, x))
+            return str(deriv_expr).replace("**", "^")
+        except Exception:
+            return "f'(x) [수치 도함수]"
+ 
     def run_pipeline(
         self,
         f_expr: str,
@@ -316,7 +315,7 @@ class CalcTechEngine:
         )
         period_label = period_buf.value.decode("utf-8", errors="replace")
 
-        MAX_KP = 64
+        MAX_KP = 128
         kp_buf = (GraphKeyPoint * MAX_KP)()
         kp_cnt = self.lib.extract_graph_keypoints(
             f_root, g_root, x_min, x_max, kp_buf, MAX_KP
@@ -418,6 +417,7 @@ class CalcTechEngine:
         return {
             "f_expr": f_expr,
             "f_latex": f_latex,
+            "df_expr": self._get_derivative_expr(f_expr), 
             "g_expr": g_expr,
             "x": x_arr,
             "y": y_arr,
@@ -433,13 +433,10 @@ class CalcTechEngine:
             "sample_interval_fn": c_sample_interval,
             "cleanup_fn": cleanup,
         }
-
-
 # ==============================================================================
 # 3. PyQt6 QPainter 기반 고성능 수학 그래프 캔버스 위젯
 # ==============================================================================
 class CalcTechCanvas(QWidget):
-
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMinimumSize(820, 520)
@@ -453,13 +450,15 @@ class CalcTechCanvas(QWidget):
         self.int_ys = np.array([])
 
         # 레이어 표시 옵션
-        self.show_derivative = True
-        self.show_asymptotes = True
-        self.show_keypoints = True
-        self.show_integral = True
+        self.show_derivative = False
+        self.show_asymptotes = False
+        self.show_keypoints = False
+        self.show_integral = False
 
         # 마우스 호버 추적
         self.hover_pos = None
+        self.hovered_kp = None         # 마우스가 올라간 특징점 딕셔너리
+        self.hovered_curve_pt = None   # 곡선 위 가장 가까운 점 (sx, sy, dx, dy)
 
         # 여백 설정
         self.margin_left = 68
@@ -502,13 +501,46 @@ class CalcTechCanvas(QWidget):
         x = sc.x_min + (pos.x() - rect.left()) / rect.width() * (sc.x_max - sc.x_min)
         y = sc.y_min + (rect.bottom() - pos.y()) / rect.height() * (sc.y_max - sc.y_min)
         return x, y
-
+    
     def mouseMoveEvent(self, event):
         self.hover_pos = event.position()
+        self.hovered_kp = None
+        self.hovered_curve_pt = None
+
+        if self.pkt:
+            rect = self._plot_rect()
+            sc = self.pkt["scale"]
+            if rect.contains(self.hover_pos):
+                mx, my = self.hover_pos.x(), self.hover_pos.y()
+
+                # 1순위: 특징점 스냅핑 (특징점 레이어가 켜져 있을 때)
+                if self.show_keypoints:
+                    best_dist = 14.0
+                    for kp in self.pkt["keypoints"]:
+                        pt = self._data_to_screen(kp["x"], kp["y"], rect, sc)
+                        dist = math.hypot(pt.x() - mx, pt.y() - my)
+                        if dist <= best_dist:
+                            best_dist = dist
+                            self.hovered_kp = (kp, pt)
+
+                # 2순위: 특징점이 아니면 곡선 f(x) 위 추적
+                if self.hovered_kp is None:
+                    xs, ys = self.pkt["x"], self.pkt["y"]
+                    if len(xs) > 0:
+                        dx_mouse, _ = self._screen_to_data(self.hover_pos, rect, sc)
+                        idx = int(np.argmin(np.abs(xs - dx_mouse)))
+                        xv, yv = float(xs[idx]), float(ys[idx])
+                        if math.isfinite(yv):
+                            pt = self._data_to_screen(xv, yv, rect, sc)
+                            if rect.contains(pt) and abs(pt.y() - my) <= 14.0:
+                                self.hovered_curve_pt = (pt, xv, yv)
+
         self.update()
 
     def leaveEvent(self, event):
         self.hover_pos = None
+        self.hovered_kp = None
+        self.hovered_curve_pt = None
         self.update()
 
     def paintEvent(self, event):
@@ -542,7 +574,7 @@ class CalcTechCanvas(QWidget):
         # 2. 그리드 및 눈금 그리기
         self._draw_grid_and_axes(painter, rect, sc)
 
-        # 클리핑 영역 설정 (그래프 선이 축 바깥으로 삐져나가지 않도록 제한)
+        # 클리핑 영역 설정
         painter.save()
         painter.setClipRect(rect)
 
@@ -567,44 +599,68 @@ class CalcTechCanvas(QWidget):
                 painter, self.pkt["x"], self.pkt["yg"], rect, sc, y_span, "#9467bd", 2.0, Qt.PenStyle.DashDotLine
             )
 
-        # 6. 특징점(극대, 극소, 절편, 변곡점, 교점, Hole) 그리기 [모듈 III]
+        # 6. 특징점 그리기 [모듈 III]
         if self.show_keypoints:
             self._draw_keypoints(painter, rect, sc)
 
-        # 7. 마우스 호버 십자선
-        if self.hover_pos and rect.contains(self.hover_pos):
-            pen_cross = QPen(QColor("#888888"), 1.0, Qt.PenStyle.DotLine)
-            painter.setPen(pen_cross)
-            painter.drawLine(
-                QPointF(self.hover_pos.x(), rect.top()),
-                QPointF(self.hover_pos.x(), rect.bottom()),
-            )
-            painter.drawLine(
-                QPointF(rect.left(), self.hover_pos.y()),
-                QPointF(rect.right(), self.hover_pos.y()),
-            )
-
         painter.restore()
 
-        # 8. 플롯 외곽 테두리
+        # 7. 플롯 외곽 테두리
         painter.setPen(QPen(QColor("#333333"), 1.2))
         painter.drawRect(rect)
 
-        # 9. 좌상단 정적분 결과 카드 & 우상단 범례 오버레이
+        # 8. 좌상단 정적분 결과 카드 & 우상단 범례 오버레이
         if self.show_integral:
             self._draw_integral_info_box(painter, rect)
         self._draw_legend_box(painter, rect)
 
-        # 10. 우하단 마우스 좌표 표시
-        if self.hover_pos and rect.contains(self.hover_pos):
-            dx, dy = self._screen_to_data(self.hover_pos, rect, sc)
-            painter.setPen(QColor("#444444"))
-            painter.setFont(QFont("Consolas", 9))
-            painter.drawText(
-                QRectF(rect.right() - 210, rect.bottom() + 24, 210, 20),
-                Qt.AlignmentFlag.AlignRight,
-                f"x = {dx:.4f}, y = {dy:.4f}",
-            )
+        # 9. 특징점 / 곡선 스냅핑 말풍선 툴팁
+        self._draw_hover_tooltip(painter, rect)
+
+    def _draw_hover_tooltip(self, painter: QPainter, rect: QRectF):
+        if self.hovered_kp is not None:
+            kp, pt = self.hovered_kp
+            type_name, color_hex, _ = KP_TYPE_STYLES.get(kp["type"], ("특징점", "#111827", "circle"))
+            color = QColor(color_hex)
+
+            # 강조 외곽 링
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(color, 2.2))
+            painter.drawEllipse(pt, 8.5, 8.5)
+
+            text = f"{type_name} {kp['label']}"
+            border_color = color
+        elif self.hovered_curve_pt is not None:
+            pt, xv, yv = self.hovered_curve_pt
+            painter.setBrush(QBrush(QColor("#1f77b4")))
+            painter.setPen(QPen(QColor("#ffffff"), 1.5))
+            painter.drawEllipse(pt, 5.0, 5.0)
+
+            text = f"({xv:.3f}, {yv:.3f})"
+            border_color = QColor("#1f77b4")
+        else:
+            return
+
+        font = QFont("Malgun Gothic", 9, QFont.Weight.Bold)
+        painter.setFont(font)
+        fm = painter.fontMetrics()
+        box_w = fm.horizontalAdvance(text) + 18
+        box_h = 26
+
+        bx = pt.x() + 12
+        by = pt.y() - box_h - 8
+        if bx + box_w > rect.right():
+            bx = pt.x() - box_w - 12
+        if by < rect.top():
+            by = pt.y() + 12
+
+        box = QRectF(bx, by, box_w, box_h)
+        painter.setBrush(QBrush(QColor(255, 255, 255, 242)))
+        painter.setPen(QPen(border_color, 1.3))
+        painter.drawRoundedRect(box, 5, 5)
+
+        painter.setPen(QColor("#111827"))
+        painter.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
 
     def _draw_grid_and_axes(self, painter: QPainter, rect: QRectF, sc: AScale):
         tick_font = QFont("Consolas", 8)
@@ -811,10 +867,10 @@ class CalcTechCanvas(QWidget):
             txt,
         )
 
-    def _draw_legend_box(self, painter: QPainter, rect: QRectF):
+    def _draw_legend_box(self, painter: QPainter, rect: QRectF): 
         items = [("#1f77b4", f"f(x) = {self.pkt['f_expr']}")]
         if self.show_derivative:
-            items.append(("#ff7f0e", "도함수 f'(x) [모듈 II]"))
+            items.append(("#ff7f0e", f"f'(x) = {self.pkt['df_expr']}"))
         if self.pkt["yg"] is not None:
             items.append(("#9467bd", f"g(x) = {self.pkt['g_expr']}"))
         if self.show_asymptotes:
@@ -842,6 +898,52 @@ class CalcTechCanvas(QWidget):
                 label,
             )
 
+    def _draw_hover_tooltip(self, painter: QPainter, rect: QRectF):
+        if self.hovered_kp is not None:
+            kp, pt = self.hovered_kp
+            type_name, color_hex, _ = KP_TYPE_STYLES.get(kp["type"], ("특징점", "#111827", "circle"))
+            color = QColor(color_hex)
+
+            # 강조 외곽 링
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(color, 2.2))
+            painter.drawEllipse(pt, 8.5, 8.5)
+
+            text = f"{type_name} {kp['label']}"
+            border_color = color
+        elif self.hovered_curve_pt is not None:
+            pt, xv, yv = self.hovered_curve_pt
+            # 곡선 위 스냅 점
+            painter.setBrush(QBrush(QColor("#1f77b4")))
+            painter.setPen(QPen(QColor("#ffffff"), 1.5))
+            painter.drawEllipse(pt, 5.0, 5.0)
+
+            text = f"({xv:.3f}, {yv:.3f})"
+            border_color = QColor("#1f77b4")
+        else:
+            return
+
+        font = QFont("Malgun Gothic", 9, QFont.Weight.Bold)
+        painter.setFont(font)
+        fm = painter.fontMetrics()
+        box_w = fm.horizontalAdvance(text) + 18
+        box_h = 26
+
+        # 화면 우측/상단 경계를 벗어나지 않도록 말풍선 위치 자동 보정
+        bx = pt.x() + 12
+        by = pt.y() - box_h - 8
+        if bx + box_w > rect.right():
+            bx = pt.x() - box_w - 12
+        if by < rect.top():
+            by = pt.y() + 12
+
+        box = QRectF(bx, by, box_w, box_h)
+        painter.setBrush(QBrush(QColor(255, 255, 255, 242)))
+        painter.setPen(QPen(border_color, 1.3))
+        painter.drawRoundedRect(box, 5, 5)
+
+        painter.setPen(QColor("#111827"))
+        painter.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
 
 # ==============================================================================
 # 4. PyQt6 메인 윈도우 (수식 입력, 슬라이더, 레이어 제어 UI)
@@ -903,19 +1005,19 @@ class CalcTechMainWindow(QMainWindow):
         # 2. 레이어 표시 토글 체크박스 바
         toggle_bar = QHBoxLayout()
         self.chk_deriv = QCheckBox("도함수 f'(x) 표시")
-        self.chk_deriv.setChecked(True)
+        self.chk_deriv.setChecked(False)
         self.chk_deriv.toggled.connect(self._on_toggle_layers)
 
         self.chk_asymp = QCheckBox("점근선 표시 [모듈 IV]")
-        self.chk_asymp.setChecked(True)
+        self.chk_asymp.setChecked(False)
         self.chk_asymp.toggled.connect(self._on_toggle_layers)
 
         self.chk_kp = QCheckBox("특징점 표시 [모듈 III]")
-        self.chk_kp.setChecked(True)
+        self.chk_kp.setChecked(False)
         self.chk_kp.toggled.connect(self._on_toggle_layers)
 
         self.chk_int = QCheckBox("정적분 영역 표시 [모듈 II]")
-        self.chk_int.setChecked(True)
+        self.chk_int.setChecked(False)
         self.chk_int.toggled.connect(self._on_toggle_layers)
 
         for chk in (self.chk_deriv, self.chk_asymp, self.chk_kp, self.chk_int):
@@ -1035,8 +1137,6 @@ class CalcTechMainWindow(QMainWindow):
         if self.canvas.pkt and "cleanup_fn" in self.canvas.pkt:
             self.canvas.pkt["cleanup_fn"]()
         super().closeEvent(event)
-
-
 # ==============================================================================
 # 5. 애플리케이션 엔트리 포인트
 # ==============================================================================
