@@ -1,3 +1,4 @@
+#region 라이브러리 선언부
 import ctypes
 from ctypes import c_bool, c_char, c_char_p, c_double, c_int, POINTER, Structure
 import math
@@ -27,9 +28,9 @@ try:
     HAS_SYMPY = True
 except ImportError:
     HAS_SYMPY = False
-# ==============================================================================
+#endregion
+
 # 0. 레포지토리 내의 C DLL 파일 로드
-# ==============================================================================
 def load_calctech_dll() -> ctypes.CDLL:
     if platform.system() != "Windows":
         raise OSError("CalcTechCProject.dll은 Windows 환경에서만 실행할 수 있습니다.")
@@ -60,11 +61,9 @@ def load_calctech_dll() -> ctypes.CDLL:
     raise FileNotFoundError(
         f"[CalcTech] 'CalcTechCProject.dll'을 찾을 수 없습니다.\n"
         f"Git 저장소 최상위 폴더({repo_root})에 CalcTechCProject.dll 파일이 있는지 확인하세요."
-    )
+    ) 
 
-# ==============================================================================
 # 1. C 구조체 및 열거형 매핑 ("CalcTech공용두꺼비집.h" 기준)
-# ==============================================================================
 class ASTNode(Structure):
     pass
 class ScaleOption(Structure):
@@ -111,9 +110,8 @@ KP_TYPE_STYLES = {
     5: ("교점", "#e377c2", "star"),
     6: ("특이점(Hole)", "#7f7f7f", "hole"),
 }
-# ==============================================================================
+
 # 2. C 모듈(모듈 I ~ IV) 자동 컴파일 및 ctypes 바인딩 로더
-# ==============================================================================
 class CalcTechEngine:
     def __init__(self):
         # 0번 항목에 추가한 DLL 로더 함수 호출
@@ -433,9 +431,8 @@ class CalcTechEngine:
             "sample_interval_fn": c_sample_interval,
             "cleanup_fn": cleanup,
         }
-# ==============================================================================
+
 # 3. PyQt6 QPainter 기반 고성능 수학 그래프 캔버스 위젯
-# ==============================================================================
 class CalcTechCanvas(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -945,9 +942,7 @@ class CalcTechCanvas(QWidget):
         painter.setPen(QColor("#111827"))
         painter.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
 
-# ==============================================================================
 # 4. PyQt6 메인 윈도우 (수식 입력, 슬라이더, 레이어 제어 UI)
-# ==============================================================================
 class CalcTechMainWindow(QMainWindow):
 
     def __init__(self, engine: CalcTechEngine):
@@ -1137,9 +1132,8 @@ class CalcTechMainWindow(QMainWindow):
         if self.canvas.pkt and "cleanup_fn" in self.canvas.pkt:
             self.canvas.pkt["cleanup_fn"]()
         super().closeEvent(event)
-# ==============================================================================
+
 # 5. 애플리케이션 엔트리 포인트
-# ==============================================================================
 if __name__ == "__main__":
     app = QApplication(sys.argv)
     app.setFont(QFont("Malgun Gothic", 9))
