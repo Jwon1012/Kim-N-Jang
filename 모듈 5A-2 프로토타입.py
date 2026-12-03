@@ -1,3 +1,4 @@
+# region 0. 라이브러리 선언부
 import ctypes
 from ctypes import c_bool, c_char, c_char_p, c_double, c_int, POINTER, Structure
 import math
@@ -34,30 +35,25 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-
 try:
     import sympy as sp
 
     HAS_SYMPY = True
 except ImportError:
     HAS_SYMPY = False
+#endregion
 
-
-# ==============================================================================
-# 1. C 구조체 매핑 ("CalcTech공용두꺼비집.h" 호환)
-# ==============================================================================
+# region 1. C 구조체 매핑 ("CalcTech공용두꺼비집.h" 호환)
 class ASTNode(Structure):
     pass
 
-
 class ScaleOption(Structure):
     _fields_ = [
-        ("x_unit_mode", c_int),
         ("scale_target", c_int),
-        ("include_origin_y", c_bool),
+        ("x_unit_mode", c_int),
+        ("include_origin_y", c_int),
         ("target_ticks", c_int),
     ]
-
 
 class AScale(Structure):
     _fields_ = [
@@ -71,15 +67,14 @@ class AScale(Structure):
         ("is_1to1_locked", c_int),
     ]
 
-
 class GraphKeyPoint(Structure):
     _fields_ = [
-        ("type", c_int),  # 0:X절편, 1:Y절편, 2:극대, 3:극소, 4:변곡, 5:교점, 6:Hole
         ("x", c_double),
         ("y", c_double),
+        ("type", c_int), # 0:X절편, 1:Y절편, 2:극대, 3:극소, 4:변곡, 5:교점, 6:Hole
+        ("source_func", c_int),
         ("label", c_char * 64),
     ]
-
 
 class GAsymp(Structure):
     _fields_ = [
@@ -90,7 +85,6 @@ class GAsymp(Structure):
         ("final_residual", c_double),
         ("equation", c_char * 96),
     ]
-
 
 KP_STYLE = {
     0: ("X절편", QColor("#2ca02c")),
@@ -114,11 +108,9 @@ DERIVATIVE_MODES = [
     "IX. 테일러 급수 근사 & 오차",
     "X. 역함수 투영 & 곡률·접촉원",
 ]
+#endregion
 
-
-# ==============================================================================
-# 2. 무리수·초월수 기호 복원기 (모듈 III format_symbolic_or_decimal 확장)
-# ==============================================================================
+# region 2. 무리수·초월수 기호 복원기 (모듈 III format_symbolic_or_decimal 확장)
 def restore_symbolic_irrational(val: float, eps: float = 1e-7) -> str:
     if val is None or math.isnan(val) or math.isinf(val):
         return "NaN"
@@ -204,11 +196,9 @@ def restore_symbolic_irrational(val: float, eps: float = 1e-7) -> str:
             return f"-ln({n})"
 
     return f"{val:.5f}"
+#endregion
 
-
-# ==============================================================================
-# 3. 분수함수 분모=0 지점 및 비수직 점근선 1차 후보 추출기 (모듈 IV 연동)
-# ==============================================================================
+# region 3. 분수함수 분모=0 지점 및 비수직 점근선 1차 후보 추출기 (모듈 IV 연동)
 def extract_rational_asymptote_candidates(expr_str: str):
     vert_candidates = []
     nonvert_rhs = []
@@ -236,28 +226,27 @@ def extract_rational_asymptote_candidates(expr_str: str):
 
         # 2) 유리함수 다항식 나눗셈 -> 비수직 점근선 1차 후보
         if sym_expr.is_rational_function(x) and den != 1:
-            q, _ = sp.div(sp.Poly(sp.expand(num), x), sp.Poly(sp.expand(den), x))
+            q, r = sp.div(sp.Poly(sp.expand(num), x), sp.Poly(sp.expand(den), x))
             q_expr = sp.simplify(q.as_expr())
-            deg = sp.degree(q_expr, x)
-            c_rhs = str(q_expr).replace("**", "^")
-            if deg == 0:
-                nonvert_rhs.append(c_rhs)
-                nonvert_types.append(1)
-            elif deg == 1:
-                nonvert_rhs.append(c_rhs)
-                nonvert_types.append(2)
-            elif deg >= 2:
-                nonvert_rhs.append(c_rhs)
-                nonvert_types.append(3)
+            if r != 0 and sp.simplify(q_expr - sym_expr) != 0:
+                deg = sp.degree(q_expr, x)
+                c_rhs = str(q_expr).replace("**", "^")
+                if deg == 0:
+                    nonvert_rhs.append(c_rhs)
+                    nonvert_types.append(1)
+                elif deg == 1:
+                    nonvert_rhs.append(c_rhs)
+                    nonvert_types.append(2)
+                elif deg >= 2:
+                    nonvert_rhs.append(c_rhs)
+                    nonvert_types.append(3)
     except Exception:
         pass
 
     return vert_candidates, nonvert_rhs, nonvert_types
+# endregion
 
-
-# ==============================================================================
-# 4. CalcTech 백엔드 엔진 (모듈 I~IV C DLL 우선 로드 + SymPy 자동 폴백)
-# ==============================================================================
+# region 4. CalcTech 백엔드 엔진 (모듈 I~IV C DLL 우선 로드 + SymPy 자동 폴백)
 class CalcTechBackend:
 
     def __init__(self):
@@ -267,7 +256,7 @@ class CalcTechBackend:
     def _try_load_c_library(self):
         c_sources = ["모듈I.c", "모듈II.c", "모듈III.c", "모듈IV.c"]
         is_win = platform.system() == "Windows"
-        lib_name = "calctech.dll" if is_win else "./libcalctech.so"
+        lib_name = "CalctechCProject.dll" if is_win else "./libcalctech.so"
 
         try:
             if not os.path.exists(lib_name) and all(os.path.exists(s) for s in c_sources):
@@ -667,11 +656,9 @@ class CalcTechBackend:
             "eval_fn": eval_fn,
             "int_fn": int_fn,
         }
+# endregion
 
-
-# ==============================================================================
-# 5. 순수 PyQt6 네이티브 벡터 그래프 & PIP 서브캔버스 위젯
-# ==============================================================================
+# region 5. 순수 PyQt6 네이티브 벡터 그래프 & PIP 서브캔버스 위젯
 class CalcTechQtCanvas(QWidget):
     """
     Matplotlib 없이 PyQt6 QPainter만으로 메인 좌표평면 + 10대 파생함수 PIP 서브캔버스를
@@ -688,6 +675,13 @@ class CalcTechQtCanvas(QWidget):
         self.int_a = -1.5
         self.int_b = 2.0
 
+        # 드래그 가능한 PIP 위치 상태
+        self.pip_offset = None          # None이면 우상단 기본 위치
+        self.pip_rect_cache = QRectF()
+        self.is_dragging_pip = False
+        self.drag_start_pos = QPointF()
+        self.drag_start_offset = QPointF()
+
     def set_data(self, pkt):
         self.pkt = pkt
         self.update()
@@ -700,6 +694,28 @@ class CalcTechQtCanvas(QWidget):
         self.int_b = b
         self.update()
 
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.pip_rect_cache.contains(event.position()):
+            self.is_dragging_pip = True
+            self.drag_start_pos = event.position()
+            self.drag_start_offset = QPointF(self.pip_rect_cache.topLeft())
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+
+    def mouseMoveEvent(self, event):
+        if self.is_dragging_pip:
+            delta = event.position() - self.drag_start_pos
+            self.pip_offset = self.drag_start_offset + delta
+            self.update()
+        elif self.pip_rect_cache.contains(event.position()):
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+        else:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.is_dragging_pip:
+            self.is_dragging_pip = False
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+
     @staticmethod
     def _to_screen(x, y, x_min, x_max, y_min, y_max, rect: QRectF) -> QPointF:
         sx = rect.left() + (x - x_min) / (x_max - x_min) * rect.width()
@@ -707,6 +723,7 @@ class CalcTechQtCanvas(QWidget):
         return QPointF(sx, sy)
 
     def _draw_curve(self, painter: QPainter, xs, ys, x_min, x_max, y_min, y_max, rect: QRectF, pen: QPen):
+        painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(pen)
         path = QPainterPath()
         started = False
@@ -784,8 +801,15 @@ class CalcTechQtCanvas(QWidget):
         main_rect = QRectF(24, 44, w - 48, h - 64)
         pip_w = min(360.0, main_rect.width() * 0.36)
         pip_h = min(240.0, main_rect.height() * 0.36)
-        pip_rect = QRectF(main_rect.right() - pip_w - 14, main_rect.top() + 14, pip_w, pip_h)
 
+        if self.pip_offset is None:
+            px = main_rect.right() - pip_w - 14
+            py = main_rect.top() + 14
+        else:
+            px = max(main_rect.left() + 6, min(self.pip_offset.x(), main_rect.right() - pip_w - 6))
+            py = max(main_rect.top() + 6, min(self.pip_offset.y(), main_rect.bottom() - pip_h - 6))
+        pip_rect = QRectF(px, py, pip_w, pip_h)
+        self.pip_rect_cache = pip_rect
         x = self.pkt["x"]
         y = self.pkt["y"]
         dy = self.pkt["dy"]
@@ -808,21 +832,35 @@ class CalcTechQtCanvas(QWidget):
         painter.save()
         painter.setClipRect(main_rect)
 
-        # 2. 정적분 영역 [a, b] 반투명 폴리곤 채우기
+        # 2. 정적분 영역 [a, b] 반투명 폴리곤 채우기 (점근선·불연속 구간 자동 분할)
         a, b = self.int_a, self.int_b
         lo, hi = (a, b) if a <= b else (b, a)
-        mask = (x >= lo) & (x <= hi) & np.isfinite(y)
-        if np.any(mask):
-            poly = QPolygonF()
-            xs_m, ys_m = x[mask], y[mask]
-            poly.append(self._to_screen(float(xs_m[0]), 0.0, x_min, x_max, y_min, y_max, main_rect))
-            for xv, yv in zip(xs_m, ys_m):
-                poly.append(self._to_screen(float(xv), float(yv), x_min, x_max, y_min, y_max, main_rect))
-            poly.append(self._to_screen(float(xs_m[-1]), 0.0, x_min, x_max, y_min, y_max, main_rect))
+        mask = (x >= lo) & (x <= hi) & np.isfinite(y) & (np.abs(y) < (y_max - y_min) * 3.5)
+        indices = np.where(mask)[0]
+        if len(indices) > 1:
             fill_col = QColor(44, 160, 44, 65) if a <= b else QColor(214, 39, 40, 65)
             painter.setBrush(QBrush(fill_col))
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawPolygon(poly)
+
+            splits = [0]
+            for k in range(1, len(indices)):
+                i_prev, i_curr = indices[k - 1], indices[k]
+                if i_curr - i_prev > 1 or (
+                    y[i_prev] * y[i_curr] < 0 and abs(y[i_curr] - y[i_prev]) > (y_max - y_min)
+                ):
+                    splits.append(k)
+            splits.append(len(indices))
+
+            for s in range(len(splits) - 1):
+                seg = indices[splits[s]:splits[s + 1]]
+                if len(seg) < 2:
+                    continue
+                poly = QPolygonF()
+                poly.append(self._to_screen(float(x[seg[0]]), 0.0, x_min, x_max, y_min, y_max, main_rect))
+                for idx_i in seg:
+                    poly.append(self._to_screen(float(x[idx_i]), float(y[idx_i]), x_min, x_max, y_min, y_max, main_rect))
+                poly.append(self._to_screen(float(x[seg[-1]]), 0.0, x_min, x_max, y_min, y_max, main_rect))
+                painter.drawPolygon(poly)
 
         # 3. 점근선 점선 렌더링 (모듈 IV 검증 결과)
         asymp_pen = QPen(QColor("#d62728"), 1.5, Qt.PenStyle.DashDotLine)
@@ -854,7 +892,7 @@ class CalcTechQtCanvas(QWidget):
             )
 
         # 5. 특징점 마커 및 기호 라벨 렌더링
-        painter.setFont(QFont("Malgun Gothic", 8.5, QFont.Weight.Bold))
+        painter.setFont(QFont("Malgun Gothic", 9, QFont.Weight.Bold))
         for kp in self.pkt["keypoints"]:
             kx, ky = kp["x"], kp["y"]
             if not (x_min <= kx <= x_max and y_min <= ky <= y_max):
@@ -873,7 +911,7 @@ class CalcTechQtCanvas(QWidget):
         painter.setPen(QPen(QColor("#2ca02c"), 1.3))
         painter.drawRoundedRect(hud_rect, 6, 6)
         painter.setPen(QColor("#1b5e20"))
-        painter.setFont(QFont("Malgun Gothic", 9.5, QFont.Weight.Bold))
+        painter.setFont(QFont("Malgun Gothic", 10, QFont.Weight.Bold))
         painter.drawText(
             hud_rect.adjusted(10, 6, -10, -6),
             f"정적분 구간: [{a:.2f}, {b:.2f}]\n심프슨 1/3 결과: {int_val:.6f}",
@@ -906,7 +944,7 @@ class CalcTechQtCanvas(QWidget):
             painter.setBrush(QBrush(QColor("#d62728")))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawEllipse(pt_t, 5.0, 5.0)
-
+            painter.setBrush(Qt.BrushStyle.NoBrush)
         # PIP 서브캔버스 데이터 계산
         pip_x = x
         pip_y = dy
@@ -914,6 +952,22 @@ class CalcTechQtCanvas(QWidget):
         pip_title = DERIVATIVE_MODES[mode]
 
         if mode == 0:  # I. 접선 영역 넓이 S(t)
+            t_grid = np.linspace(x_min + 0.1, x_max - 0.1, 60)
+            s_vals = []
+            y_clean = np.where(np.isfinite(y) & (np.abs(y) < 200.0), y, np.nan)
+            for ti in t_grid:
+                ii = int(np.clip(round((ti - x_min) / (x_max - x_min) * (len(x) - 1)), 0, len(x) - 1))
+                fti, dfti = float(y_clean[ii]), float(dy[ii])
+                if not math.isfinite(fti) or not math.isfinite(dfti) or abs(dfti) > 100.0:
+                    s_vals.append(np.nan)
+                    continue
+                xs = np.linspace(0.0, ti, 40)
+                ys_i = np.interp(xs, x, np.nan_to_num(y_clean, nan=0.0))
+                ts_i = dfti * (xs - ti) + fti
+                area = np.trapezoid(np.abs(ys_i - ts_i), xs) if hasattr(np, "trapezoid") else np.trapz(np.abs(ys_i - ts_i), xs)
+                val_a = abs(float(area))
+                s_vals.append(val_a if val_a < 500.0 else np.nan)
+            pip_x, pip_y = t_grid, np.array(s_vals)
             t_grid = np.linspace(x_min + 0.1, x_max - 0.1, 60)
             s_vals = []
             for ti in t_grid:
@@ -924,11 +978,11 @@ class CalcTechQtCanvas(QWidget):
                 ts_i = dfti * (xs - ti) + fti
                 area = np.trapezoid(np.abs(ys_i - ts_i), xs) if hasattr(np, "trapezoid") else np.trapz(np.abs(ys_i - ts_i), xs)
                 s_vals.append(abs(float(area)))
-            pip_x, pip_y = t_grid, np.array(s_vals)
+            pip_x, pip_y = t_grid, np.array(s_vals)    
         elif mode == 1:  # II. 정적분 변화량 g(x) = ∫_t^x f(u)du
             dx = x[1] - x[0]
             cum = np.cumsum(np.nan_to_num(y, nan=0.0)) * dx
-            pip_y = cum - cum[idx_t]
+            pip_y = cum - cum[idx_t]  
         elif mode == 2:  # III. 접선과 좌표축 삼각형 넓이
             with np.errstate(divide="ignore", invalid="ignore"):
                 xi = x - y / dy
@@ -985,6 +1039,7 @@ class CalcTechQtCanvas(QWidget):
 
         painter.save()
         painter.setClipRect(pip_rect)
+        pip_y = np.where(np.isfinite(pip_y) & (np.abs(pip_y) < 1e4), pip_y, np.nan)
         self._draw_curve(painter, pip_x, pip_y, px_min, px_max, py_min, py_max, pip_rect, QPen(QColor("#2ca02c"), 2.0))
         if pip_y2 is not None:
             self._draw_curve(
@@ -1001,11 +1056,9 @@ class CalcTechQtCanvas(QWidget):
         painter.setFont(QFont("Malgun Gothic", 9, QFont.Weight.Bold))
         painter.drawText(QPointF(pip_rect.left() + 8, pip_rect.top() + 18), f"PIP: {pip_title}")
         painter.restore()
+#endregion
 
-
-# ==============================================================================
-# 6. PyQt6 메인 윈도우 (수식 입력 + 10대 파생함수 메뉴 + 실시간 슬라이더)
-# ==============================================================================
+# region 6. PyQt6 메인 윈도우 (수식 입력 + 10대 파생함수 메뉴 + 실시간 슬라이더)
 class CalcTechMainWindow(QMainWindow):
 
     def __init__(self):
@@ -1167,10 +1220,9 @@ class CalcTechMainWindow(QMainWindow):
             lines.append(f"  - {t_name}: {kp['label']}")
 
         self.report_box.setPlainText("\n".join(lines))
-
-
 if __name__ == "__main__":
     app = QApplication(sys.argv)
     win = CalcTechMainWindow()
     win.show()
     sys.exit(app.exec())
+#endregion
