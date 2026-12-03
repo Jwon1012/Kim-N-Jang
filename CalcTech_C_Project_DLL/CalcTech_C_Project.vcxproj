@@ -179,12 +179,12 @@
     <ClInclude Include="pch.h" />
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="CalcTech_C_Project.c" />
     <ClCompile Include="dllmain.c" />
-    <ClCompile Include="모듈I.c" />
-    <ClCompile Include="모듈II.c" />
-    <ClCompile Include="모듈III.c" />
-    <ClCompile Include="모듈IV.c" />
+    <ClCompile Include="모듈1A.c" />
+    <ClCompile Include="모듈1B.c" />
+    <ClCompile Include="모듈2.c" />
+    <ClCompile Include="모듈3.c" />
+    <ClCompile Include="모듈4.c" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

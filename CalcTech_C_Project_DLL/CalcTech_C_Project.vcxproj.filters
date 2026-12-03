@@ -29,22 +29,22 @@
     </ClInclude>
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="CalcTech_C_Project.c">
-      <Filter>소스 파일</Filter>
-    </ClCompile>
     <ClCompile Include="dllmain.c">
       <Filter>소스 파일</Filter>
     </ClCompile>
-    <ClCompile Include="모듈I.c">
+    <ClCompile Include="모듈1A.c">
       <Filter>소스 파일</Filter>
     </ClCompile>
-    <ClCompile Include="모듈III.c">
+    <ClCompile Include="모듈3.c">
       <Filter>소스 파일</Filter>
     </ClCompile>
-    <ClCompile Include="모듈IV.c">
+    <ClCompile Include="모듈4.c">
       <Filter>소스 파일</Filter>
     </ClCompile>
-    <ClCompile Include="모듈II.c">
+    <ClCompile Include="모듈2.c">
+      <Filter>소스 파일</Filter>
+    </ClCompile>
+    <ClCompile Include="모듈1B.c">
       <Filter>소스 파일</Filter>
     </ClCompile>
   </ItemGroup>

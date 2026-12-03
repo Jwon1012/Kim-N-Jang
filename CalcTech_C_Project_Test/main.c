@@ -24,7 +24,28 @@ static void print_help(void)
     printf("    - abs(식)                      : 절댓값 함수 (예: abs(-4) => 4, abs(x) => |x|\n");
     printf("=======================================================================\n");
 }
+static void print_editor_help(void)
+{
+    system("cls");
+    printf("\n================ [ 모듈 1B: WYSIWYG 수식 편집기 가이드 ] ================\n");
+    printf(" 1. 수식 구조 단축키 (F1 ~ F4)\n");
+    printf("    - [ F1 ] : 분수 생성       (\\frac{□}{□})  -> 생성 후 분자 칸으로 이동\n");
+    printf("    - [ F2 ] : 거듭제곱 생성   ({□}^{□})     -> 생성 후 밑(Base) 칸으로 이동\n");
+    printf("    - [ F3 ] : 제곱근 생성     (\\sqrt{□})     -> 생성 후 루트 안쪽 칸으로 이동\n");
+    printf("    - [ F4 ] : 괄호 생성       (\\left(□\\right))\n\n");
 
+    printf(" 2. 커서(|) 및 빈칸(■) 이동 조작법\n");
+    printf("    - [ ← / → ] : 글자 이동 / 빈칸 순서대로 넘어가기 / 구조 바깥으로 탈출\n");
+    printf("    - [ ↑ / ↓ ] : 분수에서 분자 <-> 분모 위아래 점프\n");
+    printf("    - [ Backspace ] : 앞 글자 삭제 / 빈칸(■) 상태에서 누르면 분수·루트 해체\n\n");
+
+    printf(" 3. 종료 및 분석 실행\n");
+    printf("    - [ Enter ] : 수식 완성 확정 -> 모듈 1A·3 그래핑/특징점 분석 실행\n");
+    printf("    - [ ESC ]   : 편집 취소 후 메인 프롬프트로 복귀\n");
+    printf("=========================================================================\n");
+    printf("  편집기로 돌아가려면 아무 키나 누르세요...");
+    _getch();
+}
 // lim(x, target, expr) 형태의 AST 노드를 수치적으로 평가해 극한값 반환
 static double eval_limit_node(const ASTNode* lim_node) {
     if (!lim_node || lim_node->type != NODE_SPECIAL_OP || strcmp(lim_node->value, "lim") != 0) {
@@ -173,13 +194,79 @@ static int is_exact_decimal_label(const char* str) {
     // 분수('/')나 기호 상수(pi, e, sqrt, ln)가 없으면 이미 딱 떨어지는 숫자
     return (strpbrk(str, "/pisqreln") == NULL);
 }
+
+// 모듈 1B 실시간 콘솔 편집기 (Enter로 확정 시 out_expr에 수식을 담아 1 반환, ESC 취소 시 0 반환)
+static int run_editor_console(char* out_expr, size_t out_size) {
+    EditorState* ed = editor_create();
+    char latex_buf[1024];
+    int confirmed = 0;
+
+    while (1) {
+        system("cls");
+        editor_to_latex(ed, latex_buf, sizeof(latex_buf));
+
+        printf("==================== [ 모듈 1B 실시간 콘솔 편집기 ] ====================\n");
+        printf(" 조작법: 일반키(입력) | F1(분수) | F2(거듭제곱) | F3(루트) | F4(괄호)\n");
+        printf("         방향키(커서 이동) | Enter(확정 후 1A·3 분석) | ESC(취소)\n");
+        printf("========================================================================\n\n");
+        printf("  [실시간 LaTeX] :  %s\n\n", latex_buf);
+
+        int ch = _getch();
+        if (ch == '?') {print_editor_help(); continue;}
+        if (ch == 27) break; // ESC 취소
+
+        // Enter 키: 빈칸이 모두 채워졌으면 일반 수식으로 변환해 파이프라인으로 전달
+        if (ch == 13) {
+            if (editor_to_plain_expr(ed, out_expr, out_size)) {
+                confirmed = 1;
+                break;
+            }
+            else {
+                printf("  ▶ [경고] 아직 채워지지 않은 빈칸(\\square)이 남아있습니다!\n");
+                printf("  계속하려면 아무 키나 누르세요...");
+                _getch();
+                continue;
+            }
+        }
+
+        if (ch == 8) { // Backspace
+            editor_handle_key(ed, ED_KEY_BACKSPACE);
+            continue;
+        }
+
+        // 특수키 (방향키 및 F1~F4)
+        if (ch == 0 || ch == 224) {
+            int ext = _getch();
+            switch (ext) { //아래의 숫자들은 해당 입력들이 아스키코드를 나타낸 숫자
+            case 75: editor_handle_key(ed, ED_KEY_LEFT);  break; // ←
+            case 77: editor_handle_key(ed, ED_KEY_RIGHT); break; // →
+            case 72: editor_handle_key(ed, ED_KEY_UP);    break; // ↑
+            case 80: editor_handle_key(ed, ED_KEY_DOWN);  break; // ↓
+            case 59: editor_insert_struct(ed, ED_NODE_FRAC);  break; // F1
+            case 60: editor_insert_struct(ed, ED_NODE_POW);   break; // F2
+            case 61: editor_insert_struct(ed, ED_NODE_SQRT);  break; // F3
+            case 62: editor_insert_struct(ed, ED_NODE_PAREN); break; // F4
+            }
+        }
+        // 일반 출력 가능 ASCII 문자
+        else if (ch >= 32 && ch <= 126) {
+            editor_insert_char(ed, (char)ch);
+        }
+    }
+
+    editor_free(ed);
+    system("cls");
+    return confirmed;
+}
+
 int main(void) {
     char input[256];
     double x_min = -10.0, x_max = 10.0;
 
     printf("=================================================================\n");
-    printf("  CalcTech 통합 파이프라인 테스트 (모듈 I 파서 + 모듈 III 분석기)\n");
-    printf("  기본 탐색 구간: [%.1f, %.1f]  (구간 변경: range a b / 종료: exit / 도움말: /?)\n", x_min, x_max);
+    printf("  CalcTech 통합 파이프라인 테스트 (모듈 1A/1B + 모듈 III 분석기)\n");
+    printf("  기본 탐색 구간: [%.1f, %.1f]\n", x_min, x_max);
+    printf("  명령어: edit (WYSIWYG 편집기) | range a b | /? (도움말) | exit\n");
     printf("=================================================================\n");
 
     while (1) {
@@ -188,8 +275,21 @@ int main(void) {
         input[strcspn(input, "\r\n")] = '\0';
 
         if (strcmp(input, "exit") == 0) break;
-        if (strcmp(input, "/?") == 0) print_help();
+        if (strcmp(input, "/?") == 0) {
+            print_help();
+            continue;
+        }
         if (strlen(input) == 0) continue;
+
+        // [신규] 모듈 1B WYSIWYG 콘솔 편집기 진입
+        if (strcmp(input, "edit") == 0) {
+            if (!run_editor_console(input, sizeof(input))) {
+                printf("  [취소] 편집기 모드를 종료했습니다.\n");
+                continue;
+            }
+            printf("  [모듈 1B 확정 수식] > %s\n", input);
+            // 확정된 수식이 input에 담겼으므로 그대로 아래 모듈 1A -> 3 파이프라인 실행!
+        }
 
         // 탐색 구간 변경 명령어 (예: range -5 5)
         if (strncmp(input, "range ", 6) == 0) {

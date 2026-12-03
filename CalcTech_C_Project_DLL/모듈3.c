@@ -890,7 +890,8 @@ int sample_curve_adaptive(
 
 #pragma endregion
 
-#pragma region 선발된 점근선의 방정식 후보최종 검증 및 전달
+#pragma region 점근선 관련 로직
+#pragma region 선발된 점근선의 방정식 후보 최종 검증 및 전달
 
 // ※점근선의 수학적 정의: 곡선 위의 한 점이 정해진 직선에 한없이 가까워질때 두 대상 사이의 거리가 0에 수렴하는 기준 직선
 
@@ -903,11 +904,11 @@ int sample_curve_adaptive(
      - 분수함수의 분모가 0이 되는 지점(수직 후보 x = a) 및
        다항식 나눗셈·극한 연산을 통한 비수직 점근선 후보식(y = g(x)) 1차 추출
  
-  2. [모듈 4: C 커널 후보식 정밀 검증]
+  2. [모듈 3: C 커널 후보식 정밀 검증]
      - 비수직 후보(y = g(x)): |x| -> ∞ 구간에서 잔차 r(x) = |f(x) - g(x)| -> 0 수렴 검증
      - 수직 후보(x = a): 단측(좌·우) 로그 스케일 발산 검증으로 제거 가능 특이점(Hole) 필터링
  
-  3. [모듈 4: C 커널 자체 추가 탐색 (초월함수 보완)]
+  3. [모듈 3: C 커널 자체 추가 탐색 (초월함수 보완)]
      - 파이썬이 놓친 초월함수(ln, tan, arctan 등)를 위해 C에서 직접
        화면 내 수직 경계 스캔 및 원거리 코시 수렴 판정으로 수평/수직 후보 추가 발굴
  
@@ -1129,7 +1130,7 @@ static bool evaluate_residual_convergence_dir(
     return true;
 }
 
-// 독립 API 2: 파이썬/모듈4가 넘긴 후보 식(cand_g_root)을 잔차 r(x)로 검증
+// 독립 API 2: 파이썬/모듈3이 넘긴 후보 식(cand_g_root)을 잔차 r(x)로 검증
 bool verify_candidate_asymptote_expr(
     const ASTNode* f_root,
     const ASTNode* cand_g_root,
@@ -1210,7 +1211,7 @@ static bool detect_self_horizontal_dir(const ASTNode* f_root, int dir, double* o
     double d2 = fabs(y[n - 2] - y[n - 3]);
     double d3 = fabs(y[n - 1] - y[n - 2]);
 
-    if (d3 < d2 && d2 <= d1 + 1e-12 && d3 < 1e-6) {
+    if (d3 < d2 * 0.5 && d2 <= d1 + 1e-12 && d3 < 1e-6) {
         *out_y = y[n - 1];
         *out_step_diff = d3;
         return true;
@@ -1275,4 +1276,104 @@ int extract_asymptote_equations(
     return total;
 }
 
+#pragma endregion
+
+#pragma region 분수함수 점근선 후보 검증 및 II차 자체 발굴 브릿지
+// 모듈 V(Python)가 전달한 1차 후보(수직 x값 + 비수직 식 문자열)를 모듈 III 엔진으로 검증하고,
+// 놓친 초월함수 점근선까지 2차 발굴해 최종 GAsymp 배열로 반환하는 DLL 진입점
+int calctech_analyze_asymptotes(
+    const ASTNode* f_root,                 // 주함수 f(x) AST
+    double x_min,                          // 현재 뷰포트 X 시작점
+    double x_max,                          // 현재 뷰포트 X 끝점
+    int canvas_width_px,                   // 캔버스 가로 픽셀 수
+    const double* cand_vert_xs,            // [모듈V 1차 후보] 분모=0 수직 점근선 후보 x 배열 (없으면 NULL)
+    int num_vert_cands,                    // 수직 후보 개수
+    const char* const* cand_rhs_exprs,     // [모듈V 1차 후보] 비수직 점근선 우변 식 배열 (예: "2*x - 1", 없으면 NULL)
+    const ASType* cand_types,              // 각 비수직 후보의 점근선 종류 배열 (없으면 NULL)
+    int num_nonvert_cands,                 // 비수직 후보 개수
+    GAsymp* out_asymptotes,                // [출력] 최종 확정/리포트 점근선 배열
+    int max_asymptotes                     // 출력 버퍼 최대 크기
+) {
+    if (f_root == NULL || out_asymptotes == NULL || max_asymptotes <= 0 || x_max <= x_min) {
+        return 0;
+    }
+
+    // 1. 모듈 V가 넘긴 비수직 후보 문자열들을 임시 AST로 변환
+    ASTNode** temp_g_roots = NULL;
+    char** temp_eq_strs = NULL;
+
+    if (cand_rhs_exprs != NULL && num_nonvert_cands > 0) {
+        temp_g_roots = (ASTNode**)calloc((size_t)num_nonvert_cands, sizeof(ASTNode*));
+        temp_eq_strs = (char**)calloc((size_t)num_nonvert_cands, sizeof(char*));
+
+        for (int i = 0; i < num_nonvert_cands; i++) {
+            if (cand_rhs_exprs[i] == NULL || cand_rhs_exprs[i][0] == '\0') continue;
+
+            temp_g_roots[i] = calctech_parse_formula(cand_rhs_exprs[i]);
+            temp_eq_strs[i] = (char*)malloc(96);
+            if (temp_eq_strs[i] != NULL) {
+                snprintf(temp_eq_strs[i], 96, "y = %s", cand_rhs_exprs[i]);
+            }
+        }
+    }
+
+    // 2. 모듈 III 통합 엔진 호출
+    int total = extract_asymptote_equations(
+        f_root,
+        x_min, x_max,
+        canvas_width_px,
+        (const ASTNode* const*)temp_g_roots,
+        cand_types,
+        (const char* const*)temp_eq_strs,
+        num_nonvert_cands,
+        out_asymptotes,
+        max_asymptotes
+    );
+
+    // 3. 임시 파싱한 후보 AST 및 문자열 메모리 즉시 해제
+    if (temp_g_roots != NULL) {
+        for (int i = 0; i < num_nonvert_cands; i++) {
+            if (temp_g_roots[i] != NULL) free_ast(temp_g_roots[i]);
+            if (temp_eq_strs != NULL && temp_eq_strs[i] != NULL) free(temp_eq_strs[i]);
+        }
+        free(temp_g_roots);
+        free(temp_eq_strs);
+    }
+
+    // 4. 모듈 V가 별도로 넘긴 수직 후보(분모=0 지점) 정밀 검증 및 병합
+    if (cand_vert_xs != NULL && num_vert_cands > 0) {
+        for (int i = 0; i < num_vert_cands && total < max_asymptotes; i++) {
+            double xv = cand_vert_xs[i];
+            if (isnan(xv) || isinf(xv) || xv < x_min || xv > x_max) continue;
+
+            double yl = fabs(eval_ast(f_root, xv - 1e-5));
+            double yr = fabs(eval_ast(f_root, xv + 1e-5));
+            bool div_l = (!isnan(yl) && (isinf(yl) || yl > 1e3));
+            bool div_r = (!isnan(yr) && (isinf(yr) || yr > 1e3));
+            if (!div_l && !div_r) continue;
+
+            bool dup = false;
+            for (int k = 0; k < total; k++) {
+                if (out_asymptotes[k].type == ASYMP_VERTICAL && fabs(out_asymptotes[k].value - xv) < 1e-4) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+
+            char val_str[64];
+            format_symbolic_or_decimal(xv, val_str, sizeof(val_str));
+
+            out_asymptotes[total].type = ASYMP_VERTICAL;
+            out_asymptotes[total].value = xv;
+            out_asymptotes[total].direction = (div_l && div_r) ? 0 : (div_l ? -1 : +1);
+            out_asymptotes[total].is_confirmed = true;
+            out_asymptotes[total].final_residual = NAN;
+            snprintf(out_asymptotes[total].equation, sizeof(out_asymptotes[total].equation), "x = %s", val_str);
+            total++;
+        }
+    }
+    return total;
+}
+#pragma endregion
 #pragma endregion

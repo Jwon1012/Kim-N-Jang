@@ -1,5 +1,5 @@
 ﻿#include "CalcTech공용두꺼비집.h"
-
+//모듈1A: 일반 AST 생성 모듈
 #pragma region 예약어 관리부
 // 예약어 관리 빵틀 (밀가루고 뭐고 없는 쇠통 빵틀)
 typedef struct {
@@ -224,7 +224,7 @@ static ASTNode * create_ast_node(ASTNodeType type, const char* value)
     strncpy_s(node->value, sizeof(node->value), value, _TRUNCATE);
 
     node->left = NULL; node->right = NULL;
-    node->arg_count = 0; // [수정] 반드시 0으로 초기화! (미초기화 시 쓰레기 값으로 크래시 발생)
+    node->arg_count = 0; //반드시 0으로 초기화! (미초기화 시 쓰레기 값으로 크래시 발생)
 
     for (int i = 0; i < 4; i++) node->args[i] = NULL;
     return node;

@@ -2,7 +2,7 @@
 
 //모듈II: 모듈I에서 출력한 LaTeX 수식이 그리는 그래프를 수학적으로 접근할 수 있는 함수 만들기
 
-#pragma region 미분 적분 구현부
+#pragma region 미분 적분 구현부 
  // k계 도함수 중앙 차분 가중치 테이블 전용 빵틀
 typedef struct {
     int order;               // 미분 차수 k (0 ~ 14)
@@ -53,7 +53,10 @@ double eval_ast(const ASTNode* node, double x)
         if (strcmp(node->value, "-") == 0 || strcmp(node->value, "=") == 0) return L - R;
         if (strcmp(node->value, "*") == 0) return L * R;
         if (strcmp(node->value, "/") == 0) return (fabs(R) < 1e-15) ? NAN : (L / R); //0으로 나누는 경우 제외
-        if (strcmp(node->value, "^") == 0) return pow(L, R);
+        if (strcmp(node->value, "^") == 0) {
+            // 1^∞ 또는 1^(-∞) 부정형 방어 (IEEE 754 pow(1.0, inf) == 1.0 함정 방지)
+            if (fabs(L - 1.0) < 1e-14 && (isinf(R) || isnan(R))) return NAN;
+            return pow(L, R);}
         return NAN;
     }
 
@@ -274,7 +277,7 @@ void sample_calculus_arrays(
 
 #pragma endregion
 
-#pragma region 파생함수 구현부
+//파생함수 구현부
 
 #pragma region 파생함수 I: 심프슨 the GOAT
 /* 곡선위에 그은 접선이 만드는 도형의 넓이 */
@@ -1897,4 +1900,3 @@ void generate_curvature_array(
 }
 #pragma endregion
 
-#pragma endregion

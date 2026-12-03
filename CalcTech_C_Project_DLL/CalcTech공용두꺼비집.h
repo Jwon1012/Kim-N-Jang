@@ -17,6 +17,7 @@
 #include <math.h>
 #include <complex.h>
 #include <stdbool.h>
+#include <conio.h>
 
 #pragma region 공용 상수 & 매크로 
 
@@ -58,7 +59,7 @@
 
 #pragma endregion
 
-#pragma region 모듈 I: 수식 파싱 & AST 파트 (사용자가 입력한 수식을 컴퓨터가 분석 가능한 형태로 변환
+#pragma region 모듈 IA: 수식 파싱 & 일반 AST 구현
 
 // 토큰의 종류 (숫자, 변수, 연산자, 괄호 등 분류)
 typedef enum {
@@ -144,7 +145,71 @@ CALCTECH_API void ast_to_latex(const ASTNode* node, char* out_buf, size_t max_le
 //파이썬 딸깍용 외부 공개 창구
 CALCTECH_API ASTNode* calctech_parse_formula(const char* expr);
 CALCTECH_API void calctech_free_formula(ASTNode* root);
-CALCTECH_API int calctech_formula_to_latex(const char* expr, char* out_buf, int max_len);
+CALCTECH_API void calctech_formula_to_latex(const char* expr, char* out_buf, int max_len);
+#pragma endregion
+
+#pragma region 모듈 IB: WYSIWYG 수식 편집기 및 동적 AST 엔진 (IA와는 완전히 독립된 모듈)
+
+// 편집용 AST 노드 타입 (모듈 1A의 NodeType과 이름 충돌 방지)
+typedef enum {
+    ED_NODE_ROOT,         // 최상위 루트 컨테이너
+    ED_NODE_PLACEHOLDER,  // 빈 슬롯 (□) - 커서가 들어갈 수 있는 빈칸
+    ED_NODE_TEXT,         // 숫자, 변수, 일반 연산자 문자열 (예: "2x", "+", "sin")
+    ED_NODE_FRAC,         // 분수: child[0] = 분자, child[1] = 분모
+    ED_NODE_POW,          // 거듭제곱: child[0] = 밑, child[1] = 지수
+    ED_NODE_SQRT,         // 제곱근: child[0] = 피개방수
+    ED_NODE_PAREN         // 괄호: child[0] = 내부 식
+} EditorNodeType;
+
+typedef EditorNodeType ENType;
+
+// 편집기 방향키 및 제어 키 코드
+typedef enum {
+    ED_KEY_LEFT = 1,
+    ED_KEY_RIGHT,
+    ED_KEY_UP,
+    ED_KEY_DOWN,
+    ED_KEY_BACKSPACE,
+    ED_KEY_DELETE
+} EditorKeyCode;
+
+// 동적 편집용 트리 노드 (양방향 연결로 부모/자식 탐색 가능)
+typedef struct EditorNode {
+    ENType type;
+
+    // 동적 텍스트 버퍼 (ED_NODE_TEXT일 때만 할당, 나머지는 NULL)
+
+    char* text;             // 동적 할당 문자열 포인터
+    int text_len;           // 현재 문자열 길이 (strlen 호출 절약)
+    int text_cap;           // 할당된 버퍼 용량 (초기 16 -> 부족 시 2배 확장)
+
+    int cursor_offset;
+    struct EditorNode* parent;
+    struct EditorNode* children[2];
+    struct EditorNode* prev;
+    struct EditorNode* next;
+} EditorNode;
+
+// 편집기 전체 세션 상태 (커서 위치 및 루트 관리)
+typedef struct {
+    EditorNode* root;               // 전체 수식의 최상위 루트
+    EditorNode* current;            // 현재 커서가 머물고 있는 노드
+    int is_complete;                // 내부에 ED_NODE_PLACEHOLDER가 0개면 1, 남아있으면 0
+} EditorState;
+
+// --- DLL 외부 공개 API ---
+CALCTECH_API EditorState* editor_create(void);
+CALCTECH_API void editor_free(EditorState* state);
+
+// 키 입력 처리 (일반 문자/구조 생성 및 방향키/삭제)
+CALCTECH_API void editor_insert_char(EditorState* state, char ch);
+CALCTECH_API void editor_insert_struct(EditorState* state, ENType struct_type);
+CALCTECH_API void editor_handle_key(EditorState* state, EditorKeyCode key);
+
+// 출력 직렬화 (1: 화면 렌더링용 LaTeX + 커서 마커, 2: 모듈 1A 전달용 일반 수식)
+CALCTECH_API void editor_to_latex(const EditorState* state, char* out_buf, size_t buf_size);
+CALCTECH_API int editor_to_plain_expr(const EditorState* state, char* out_buf, size_t buf_size);
+
 #pragma endregion
 
 #pragma region 모듈 II: 수치 해석 & 미적분 파트 
@@ -708,7 +773,8 @@ typedef enum {
      int max_asymptotes
  );
 
- /*모듈IV: 분수함수에서의 점근선 검토 및 추가 점근선 후보 선발*/
+// 모듈 V(Python)가 전달한 1차 후보(수직 x값 + 비수직 식 문자열)를 모듈 III 엔진으로 검증하고,
+// 놓친 초월함수 점근선까지 2차 발굴해 최종 GAsymp 배열로 반환하는 DLL 진입점
  CALCTECH_API int calctech_analyze_asymptotes(
      const ASTNode* f_root,                 // 주함수 f(x) AST
      double x_min,                          // 현재 뷰포트 X 시작점
@@ -722,11 +788,12 @@ typedef enum {
      GAsymp* out_asymptotes,                // [출력] 최종 확정/리포트 점근선 배열
      int max_asymptotes                     // 출력 버퍼 최대 크기
  );
+
 #pragma endregion
 
 #pragma region 모듈IV: C - Python 연결 패킹 모음
 // 그래프 요약 송장 (Python 전달용 메타데이터)
- typedef struct {
+typedef struct {
      int valid_count;                    // 실제 버퍼에 채워진 유효 샘플 개수
      double dx;                          // 샘플링 간격 (x_max - x_min) / (valid_count - 1)
      AScale main_axis;                   // 메인 캔버스(f, g) 축 범위 & Nice-Step

@@ -18,7 +18,7 @@ CALCTECH_API void calctech_free_formula(ASTNode* root) {
     if (root != NULL) free_ast(root);}
 
 // 3. 문자열 수식 -> LaTeX 문자열 즉시 변환
-CALCTECH_API int calctech_formula_to_latex(const char* expr, char* out_buf, int max_len) {
+CALCTECH_API void calctech_formula_to_latex(const char* expr, char* out_buf, int max_len) {
     if (expr == NULL || out_buf == NULL || max_len <= 0) return;
 
     out_buf[0] = '\0';
