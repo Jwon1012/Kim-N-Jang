@@ -1,7 +1,0 @@
-.vs/  
-x64/  
-*.dll  
-*.pdb 
-
-# 빌드 부산물은 무시하되, 배포용 핵심 DLL 파일 하나만 Git으로 추적 허용
-!CalcTechCProject.dll
