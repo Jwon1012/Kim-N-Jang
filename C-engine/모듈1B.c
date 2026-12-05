@@ -11,6 +11,12 @@ typedef struct {
     ENType target_type;
     int slot_count;
 } StructCmdSpec;
+typedef struct {
+    EditorNode* node;
+    int offset;
+    double x;      // 누적 시각적 가로 위치
+    int y_tier;    // -1: 아래(분모/아래끝), 0: 기준선, +1: 위(분자/지수/위끝)
+} CursorStop;
 static EditorNode* create_editor_node(ENType type);
 static void text_node_insert_char(EditorNode* node, char ch);
 static void free_editor_node_recursive(EditorNode* node);
@@ -24,6 +30,8 @@ static const SymbolSpec* find_greek_symbol(const char* word);
 static int check_and_transform_keyword(EditorState* state, EditorNode* node);
 static const StructCmdSpec* find_struct_cmd(const char* word);
 static EditorNode* create_struct_node(ENType type, int slot_count);
+static void delete_struct_node(EditorState* state, EditorNode* target);
+static void collect_cursor_stops(const EditorNode* node, double* cur_x, int y_tier, CursorStop* stops, int* count, int max_stops);
 #pragma endregion
 
 #pragma region 자동심볼 치환 사전
@@ -280,7 +288,7 @@ static int check_and_transform_keyword(EditorState* state, EditorNode* node) {
 }
 #pragma endregion
 
-#pragma region DLL 외부 공개 API (생성, 삽입, 커서 이동, 직렬화)
+#pragma region 수식 편집부 (생성, 삽입, 커서 이동, 직렬화)
 
 EditorState* editor_create(void) {
     EditorState* state = (EditorState*)calloc(1, sizeof(EditorState));
@@ -315,7 +323,13 @@ void editor_free(EditorState* state) {
 void editor_insert_char(EditorState* state, char ch) {
     if (!state || !state->current) return;
     EditorNode* cur = state->current;
+    if (state->sel_anchor) delete_selected_range(state);
 
+    // 0. /를 입력해도 2D  분수 노드 삽입
+    if (ch == '/') {
+        editor_insert_struct(state, ED_NODE_FRAC);
+        return;
+    }
     // 1. 빈칸(Placeholder)에 첫 글자 입력 시
     if (cur->type == ED_NODE_PLACEHOLDER) {
         EditorNode* text_node = create_editor_node(ED_NODE_TEXT);
@@ -367,25 +381,84 @@ void editor_insert_struct(EditorState* state, ENType struct_type) {
     state->current = s_node->children[0];
 }
 
+// 구조 노드(분수, 루트, 시그마, 정적분 등)를 안전하게 제거하고 커서를 앞 노드로 복구
+static void delete_struct_node(EditorState* state, EditorNode* target) {
+    if (!state || !target) return;
+
+    if (target->prev) {
+        EditorNode* prev_node = target->prev;
+        prev_node->next = target->next;
+        if (target->next) target->next->prev = prev_node;
+        target->next = NULL;
+        free_editor_node_recursive(target);
+
+        state->current = prev_node;
+        if (prev_node->type == ED_NODE_TEXT) {
+            prev_node->cursor_offset = prev_node->text_len;
+        }
+    }
+    else if (target->next) {
+        EditorNode* next_node = target->next;
+        if (target->parent) {
+            for (int i = 0; i < 4; i++) {
+                if (target->parent->children[i] == target) {
+                    target->parent->children[i] = next_node;
+                    break;
+                }
+            }
+        }
+        next_node->prev = NULL;
+        target->next = NULL;
+        free_editor_node_recursive(target);
+
+        state->current = next_node;
+        if (state->current->type == ED_NODE_TEXT) {
+            state->current->cursor_offset = 0;
+        }
+    }
+    else {
+        // 해당 줄(또는 루트)의 유일한 노드였다면 빈칸(□)으로 복원
+        EditorNode* ph = create_editor_node(ED_NODE_PLACEHOLDER);
+        replace_node_in_place(target, ph);
+        state->current = ph;
+    }
+}
+
 // 방향키 및 삭제 키 기본 이동 골격
 void editor_handle_key(EditorState* state, EditorKeyCode key) {
     if (!state || !state->current) return;
     EditorNode* cur = state->current;
+    state->sel_anchor = NULL;
 
     switch (key) {
     case ED_KEY_LEFT:
-        // 텍스트 노드 내부라면 오프셋만 왼쪽으로 이동
+        // 1. 텍스트 노드 내부라면 오프셋만 왼쪽으로 이동
         if (cur->type == ED_NODE_TEXT && cur->cursor_offset > 0) {
             cur->cursor_offset--;
         }
-        // 왼쪽 형제 노드가 있다면 그 노드의 끝으로 이동
+        // 2. 구조 노드 자체(탈출 직후 위치)에 있다면 마지막 슬롯의 끝으로 재진입
+        else if (cur->children[0] != NULL) {
+            int last_idx = 0;
+            while (last_idx + 1 < 4 && cur->children[last_idx + 1] != NULL) {
+                last_idx++;
+            }
+            EditorNode* target = cur->children[last_idx];
+            while (target && target->next) {
+                target = target->next;
+            }
+            state->current = target;
+            if (target && target->type == ED_NODE_TEXT) {
+                target->cursor_offset = target->text_len;
+            }
+        }        
+        //3. 왼쪽 형제 노드가 있다면 그 노드의 끝으로 이동
         else if (cur->prev) {
             state->current = cur->prev;
             if (state->current->type == ED_NODE_TEXT) {
                 state->current->cursor_offset = state->current->text_len;
             }
         }
-        //구조 노드(분수, 루트, 시그마, 정적분 등)의 안쪽 슬롯에 들어있을 때, 왼쪽으로 한 슬롯씩 이전 칸으로 이동
+        //4. 구조 노드(분수, 루트, 시그마, 정적분 등)의 안쪽 슬롯에 들어있을 때, 왼쪽으로 한 슬롯씩 이전 칸으로 이동
         else if (cur->parent && cur->parent->type != ED_NODE_ROOT) {
             EditorNode* head = get_head_sibling(cur);
             int moved = 0;
@@ -399,7 +472,7 @@ void editor_handle_key(EditorState* state, EditorKeyCode key) {
                     break;
                 }
             }
-            // 첫 번째 슬롯(children[0]) 맨 앞이었다면 구조 바깥 왼쪽 형제(예: "2sum"의 "2") 끝으로 탈출
+            //5. 첫 번째 슬롯(children[0]) 맨 앞이었다면 구조 바깥 왼쪽 형제(예: "2sum"의 "2") 끝으로 탈출
             if (!moved && cur->parent->prev) {
                 state->current = cur->parent->prev;
                 if (state->current->type == ED_NODE_TEXT) {
@@ -452,13 +525,16 @@ void editor_handle_key(EditorState* state, EditorKeyCode key) {
         }
         break;
     case ED_KEY_BACKSPACE:
-        // 1. 텍스트 노드 내부에 지울 글자가 남아 있는 경우
+        if (delete_selected_range(state)) break;
+        // 1. 일반 텍스트 내부 글자 삭제
         if (cur->type == ED_NODE_TEXT && cur->cursor_offset > 0) {
-            text_node_delete_char_before(cur);
+            memmove(cur->text + cur->cursor_offset - 1,
+                cur->text + cur->cursor_offset,
+                cur->text_len - cur->cursor_offset + 1);
+            cur->text_len--;
+            cur->cursor_offset--;
 
-            // 마지막 글자까지 다 지워서 텍스트가 비어버렸을 때 처리
             if (cur->text_len == 0) {
-                // 왼쪽에 형제 노드가 있다면 현재 노드를 삭제하고 앞 노드로 커서 이동
                 if (cur->prev) {
                     EditorNode* target = cur->prev;
                     target->next = cur->next;
@@ -468,7 +544,6 @@ void editor_handle_key(EditorState* state, EditorKeyCode key) {
                     state->current = target;
                     if (target->type == ED_NODE_TEXT) target->cursor_offset = target->text_len;
                 }
-                // 슬롯의 유일한 노드였다면 다시 빈칸(□)으로 복원
                 else {
                     EditorNode* ph = create_editor_node(ED_NODE_PLACEHOLDER);
                     replace_node_in_place(cur, ph);
@@ -476,47 +551,33 @@ void editor_handle_key(EditorState* state, EditorKeyCode key) {
                 }
             }
         }
-        // 2. 커서가 구조 노드(분수, 거듭제곱, 루트, 괄호) 자체 바로 뒤에 걸려 있을 때
-        else if (cur->type == ED_NODE_FRAC || cur->type == ED_NODE_POW ||
-            cur->type == ED_NODE_SQRT || cur->type == ED_NODE_PAREN) {
-            EditorNode* ph = create_editor_node(ED_NODE_PLACEHOLDER);
-            replace_node_in_place(cur, ph);
-            state->current = ph;
+        // 2. 커서가 구조 노드(분수, 시그마, 정적분 등) 바로 뒤에 있을 때
+        else if (cur->type != ED_NODE_ROOT && cur->children[0] != NULL) {
+            delete_struct_node(state, cur);
         }
-        // 3. 이미 빈칸(□) 상태에서 백스페이스를 누른 경우 -> 부모 구조 해체(언래핑)
-        else if (cur->type == ED_NODE_PLACEHOLDER && cur->parent && cur->parent->type != ED_NODE_ROOT) {
-            EditorNode* parent_struct = cur->parent;
-            EditorNode* survivor = NULL;
-
-            // 첫 번째 슬롯(분자, 밑, 루트 내부)에 유효한 식이 들어있다면 살려서 밖으로 꺼냄
-            if (parent_struct->children[0] && parent_struct->children[0] != cur &&
-                parent_struct->children[0]->type != ED_NODE_PLACEHOLDER) {
-                survivor = parent_struct->children[0];
-                parent_struct->children[0] = NULL;
+        // 3. 텍스트 맨 앞(offset == 0)이나 빈칸에서 왼쪽 형제가 구조 노드일 때
+        else if ((cur->type == ED_NODE_TEXT && cur->cursor_offset == 0 && cur->prev) ||
+            (cur->type == ED_NODE_PLACEHOLDER && cur->prev)) {
+            if (cur->prev->children[0] != NULL) {
+                delete_struct_node(state, cur->prev);
             }
-            else {
-                survivor = create_editor_node(ED_NODE_PLACEHOLDER);
+            else if (cur->prev->type == ED_NODE_SYMBOL) {
+                delete_struct_node(state, cur->prev);
             }
-
-            replace_node_in_place(parent_struct, survivor);
-            state->current = survivor;
-            if (survivor->type == ED_NODE_TEXT) survivor->cursor_offset = survivor->text_len;
         }
-        // 4. 치환된 문자가 있는 상태에서 누른 경우 -> 문자 전체를 삭제
-        else if (cur->type == ED_NODE_SYMBOL) {
-            if (cur->prev) {
-                EditorNode* target = cur->prev;
-                target->next = cur->next;
-                if (cur->next) cur->next->prev = target;
-                cur->next = NULL;
-                free_editor_node_recursive(cur);
-                state->current = target;
-                if (target->type == ED_NODE_TEXT) target->cursor_offset = target->text_len;
+        // 4. 대형 연산자를 막 생성한 직후(첫 빈칸 안)에서 바로 백스페이스를 눌렀을 때 취소 삭제
+        else if (cur->type == ED_NODE_PLACEHOLDER && !cur->prev && !cur->next &&
+            cur->parent && cur->parent->type != ED_NODE_ROOT) {
+            int all_empty = 1;
+            for (int i = 0; i < 4 && cur->parent->children[i] != NULL; i++) {
+                EditorNode* slot = cur->parent->children[i];
+                if (slot->type != ED_NODE_PLACEHOLDER || slot->next != NULL) {
+                    all_empty = 0;
+                    break;
+                }
             }
-            else {
-                EditorNode* ph = create_editor_node(ED_NODE_PLACEHOLDER);
-                replace_node_in_place(cur, ph);
-                state->current = ph;
+            if (all_empty) {
+                delete_struct_node(state, cur->parent);
             }
         }
         break;
@@ -536,6 +597,252 @@ static void text_node_delete_char_before(EditorNode* node) {
     node->text_len--;
 }
 
+static void collect_cursor_stops(const EditorNode* node, double* cur_x, int y_tier,
+    CursorStop* stops, int* count, int max_stops) {
+    if (!node || *count >= max_stops) return;
+
+    if (node->type == ED_NODE_PLACEHOLDER) {
+        if (*count < max_stops) {
+            stops[(*count)++] = (CursorStop){ (EditorNode*)node, 0, *cur_x + 0.6, y_tier };
+        }
+        *cur_x += 1.2;
+    }
+    else if (node->type == ED_NODE_TEXT) {
+        for (int i = 0; i <= node->text_len; i++) {
+            if (*count < max_stops) {
+                stops[(*count)++] = (CursorStop){ (EditorNode*)node, i, *cur_x + (double)i, y_tier };
+            }
+        }
+        *cur_x += (node->text_len > 0) ? (double)node->text_len : 0.5;
+    }
+    else if (node->type == ED_NODE_SYMBOL) {
+        *cur_x += 1.5;
+        if (*count < max_stops) {
+            stops[(*count)++] = (CursorStop){ (EditorNode*)node, 0, *cur_x, y_tier };
+        }
+    }
+    else if (node->type == ED_NODE_FRAC) {
+        double start_x = *cur_x;
+        double top_x = start_x, bot_x = start_x;
+        collect_cursor_stops(node->children[0], &top_x, y_tier + 1, stops, count, max_stops);
+        collect_cursor_stops(node->children[1], &bot_x, y_tier - 1, stops, count, max_stops);
+        *cur_x = (top_x > bot_x) ? top_x : bot_x;
+        if (*count < max_stops) {
+            stops[(*count)++] = (CursorStop){ (EditorNode*)node, 0, *cur_x + 0.2, y_tier };
+        }
+        *cur_x += 0.4;
+    }
+    else if (node->type == ED_NODE_POW || node->type == ED_NODE_NTHROOT) {
+        collect_cursor_stops(node->children[0], cur_x, y_tier, stops, count, max_stops);
+        collect_cursor_stops(node->children[1], cur_x, y_tier + 1, stops, count, max_stops);
+        if (*count < max_stops) {
+            stops[(*count)++] = (CursorStop){ (EditorNode*)node, 0, *cur_x + 0.2, y_tier };
+        }
+        *cur_x += 0.4;
+    }
+    else if (node->type == ED_NODE_INT || node->type == ED_NODE_SUM) {
+        *cur_x += 1.2; // 기호 폭
+        double sub_x = *cur_x, sup_x = *cur_x;
+        collect_cursor_stops(node->children[0], &sub_x, y_tier - 1, stops, count, max_stops);
+        collect_cursor_stops(node->children[1], &sup_x, y_tier + 1, stops, count, max_stops);
+        *cur_x = (sub_x > sup_x) ? sub_x : sup_x;
+        collect_cursor_stops(node->children[2], cur_x, y_tier, stops, count, max_stops);
+        if (node->children[3]) {
+            *cur_x += 0.8; // 'd' 기호
+            collect_cursor_stops(node->children[3], cur_x, y_tier, stops, count, max_stops);
+        }
+        if (*count < max_stops) {
+            stops[(*count)++] = (CursorStop){ (EditorNode*)node, 0, *cur_x + 0.2, y_tier };
+        }
+        *cur_x += 0.4;
+    }
+    else {
+        // 일반 1~3슬롯 구조 노드 (SQRT, PAREN, ABS, INV, LOGBASE, DIFF, LIM 등)
+        *cur_x += 1.0;
+        for (int i = 0; i < 4 && node->children[i] != NULL; i++) {
+            int sub_tier = (node->type == ED_NODE_LIM && i == 0) ? (y_tier - 1) : y_tier;
+            collect_cursor_stops(node->children[i], cur_x, sub_tier, stops, count, max_stops);
+            *cur_x += 0.4;
+        }
+        if (*count < max_stops) {
+            stops[(*count)++] = (CursorStop){ (EditorNode*)node, 0, *cur_x + 0.2, y_tier };
+        }
+        *cur_x += 0.4;
+    }
+
+    if (node->next) {
+        collect_cursor_stops(node->next, cur_x, y_tier, stops, count, max_stops);
+    }
+}
+
+void editor_drag_start(EditorState* state, double nx, double ny) {
+    if (!state) return;
+    editor_click_at(state, nx, ny);
+    state->sel_anchor = state->current;
+    state->sel_anchor_offset = (state->current && state->current->type == ED_NODE_TEXT)
+        ? state->current->cursor_offset : 0;
+}
+
+void editor_drag_update(EditorState* state, double nx, double ny) {
+    if (!state || !state->sel_anchor) return;
+    editor_click_at(state, nx, ny);
+}
+
+static int get_node_depth(const EditorNode* node) {
+    int d = 0;
+    while (node && node->parent) {
+        d++;
+        node = node->parent;
+    }
+    return d;
+}
+
+// 선택 영역이 존재하면 일괄 삭제하고 1 반환, 선택 영역이 없으면 0 반환
+static int delete_selected_range(EditorState* state) {
+    if (!state || !state->sel_anchor || !state->current) return 0;
+
+    EditorNode* a = state->sel_anchor;
+    EditorNode* b = state->current;
+    int off_a = state->sel_anchor_offset;
+    int off_b = (b->type == ED_NODE_TEXT) ? b->cursor_offset : 0;
+
+    // 선택 영역 초기화
+    state->sel_anchor = NULL;
+    state->sel_anchor_offset = 0;
+
+    // 1. 같은 텍스트 노드 내부 구간 드래그
+    if (a == b) {
+        if (a->type == ED_NODE_TEXT && off_a != off_b) {
+            int start = (off_a < off_b) ? off_a : off_b;
+            int end = (off_a > off_b) ? off_a : off_b;
+            memmove(a->text + start, a->text + end, a->text_len - end + 1);
+            a->text_len -= (end - start);
+            a->cursor_offset = start;
+
+            if (a->text_len == 0) {
+                delete_struct_node(state, a);
+            }
+            return 1;
+        }
+        return 0; // 제자리 클릭이었던 경우 일반 백스페이스로 넘김
+    }
+
+    // 2. 서로 다른 노드 간 드래그 -> 최소 공통 조상(LCA)의 직계 자식 레벨로 승격
+    int da = get_node_depth(a);
+    int db = get_node_depth(b);
+    while (da > db && a->parent) { a = a->parent; da--; }
+    while (db > da && b->parent) { b = b->parent; db--; }
+    while (a->parent != b->parent && a->parent && b->parent) {
+        a = a->parent;
+        b = b->parent;
+    }
+
+    // 한쪽이 다른 쪽의 조상이었던 경우 (예: 분수 안쪽에서 그 분수 자체로 드래그)
+    if (a == b) {
+        if (a->type != ED_NODE_ROOT) {
+            delete_struct_node(state, a);
+            return 1;
+        }
+        return 0;
+    }
+
+    // 3. 같은 부모 아래 형제 노드 순서(first -> last) 판별
+    EditorNode* first = a;
+    EditorNode* last = b;
+    EditorNode* scan = a;
+    int found = 0;
+    while (scan) {
+        if (scan == b) { found = 1; break; }
+        scan = scan->next;
+    }
+    if (!found) {
+        first = b;
+        last = a;
+    }
+
+    // first ~ last 구간 일괄 제거
+    EditorNode* parent = first->parent;
+    EditorNode* before = first->prev;
+    EditorNode* after = last->next;
+
+    EditorNode* cur_del = first;
+    while (cur_del) {
+        EditorNode* next_del = (cur_del == last) ? NULL : cur_del->next;
+        cur_del->prev = NULL;
+        cur_del->next = NULL;
+        free_editor_node_recursive(cur_del);
+        cur_del = next_del;
+    }
+
+    if (before) {
+        before->next = after;
+        if (after) after->prev = before;
+        state->current = before;
+        if (before->type == ED_NODE_TEXT) before->cursor_offset = before->text_len;
+    }
+    else if (after) {
+        if (parent) {
+            for (int i = 0; i < 4; i++) {
+                if (parent->children[i] == first) {
+                    parent->children[i] = after;
+                    break;
+                }
+            }
+        }
+        after->prev = NULL;
+        state->current = after;
+        if (after->type == ED_NODE_TEXT) after->cursor_offset = 0;
+    }
+    else if (parent) {
+        EditorNode* ph = create_editor_node(ED_NODE_PLACEHOLDER);
+        ph->parent = parent;
+        for (int i = 0; i < 4; i++) {
+            if (parent->children[i] == first) {
+                parent->children[i] = ph;
+                break;
+            }
+        }
+        state->current = ph;
+    }
+    return 1;
+}
+
+void editor_click_at(EditorState* state, double nx, double ny) {
+    if (!state || !state->root || !state->root->children[0]) return;
+
+    CursorStop stops[512];
+    int count = 0;
+    double total_x = 0.0;
+
+    collect_cursor_stops(state->root->children[0], &total_x, 0, stops, &count, 512);
+    if (count == 0 || total_x <= 0.0) return;
+
+    // 클릭된 y 비율을 층위(-1, 0, +1)로 양자화
+    int target_tier = 0;
+    if (ny > 0.18) target_tier = 1;
+    else if (ny < -0.18) target_tier = -1;
+
+    int best_idx = 0;
+    double best_dist = 1e9;
+
+    for (int i = 0; i < count; i++) {
+        double norm_x = stops[i].x / total_x;
+        double dx = norm_x - nx;
+        // 수직 층위가 다르면 가중치 페널티를 주어 분자/분모 오선택 방지
+        double dy = (double)(stops[i].y_tier - target_tier) * 0.45;
+        double dist = dx * dx + dy * dy;
+
+        if (dist < best_dist) {
+            best_dist = dist;
+            best_idx = i;
+        }
+    }
+
+    state->current = stops[best_idx].node;
+    if (state->current->type == ED_NODE_TEXT) {
+        state->current->cursor_offset = stops[best_idx].offset;
+    }
+}
 #pragma endregion
 
 #pragma region 직렬화 엔진 (LaTeX 미리보기 및 IA 전달용 수식 추출)

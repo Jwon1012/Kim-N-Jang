@@ -155,10 +155,20 @@ typedef enum {
     ED_NODE_ROOT,         // 최상위 루트 컨테이너
     ED_NODE_PLACEHOLDER,  // 빈 슬롯 (□) - 커서가 들어갈 수 있는 빈칸
     ED_NODE_TEXT,         // 숫자, 변수, 일반 연산자 문자열 (예: "2x", "+", "sin")
-    ED_NODE_FRAC,         // 분수: child[0] = 분자, child[1] = 분모
-    ED_NODE_POW,          // 거듭제곱: child[0] = 밑, child[1] = 지수
+    ED_NODE_SYMBOL,      // 그리스 문자 및 수학 상수 기호 노드 
     ED_NODE_SQRT,         // 제곱근: child[0] = 피개방수
-    ED_NODE_PAREN         // 괄호: child[0] = 내부 식
+    ED_NODE_FRAC,        // [2] 분수: [0]분자, [1]분모
+    ED_NODE_POW,         // [2] 거듭제곱: [0]밑, [1]지수
+    ED_NODE_PAREN,       // [1] 괄호: [0]내부
+    ED_NODE_ABS,         // [1] 절댓값: [0]내부
+    ED_NODE_INV,         // [1] 역함수: [0]원함수 f(x)
+    ED_NODE_NTHROOT,     // [2] n제곱근: [0]차수, [1]피개방수
+    ED_NODE_LOGBASE,     // [2] 밑이 있는 로그: [0]밑, [1]진수
+    ED_NODE_INDEF_INT,   // [2] 부정적분: [0]피적분식, [1]적분변수
+    ED_NODE_DIFF,        // [3] 라이프니츠 미분: [0]피미분식, [1]변수, [2]차수
+    ED_NODE_LIM,         // [3] 극한: [0]변수, [1]목표값, [2]극한식
+    ED_NODE_SUM,         // [3] 시그마 급수: [0]아래끝(k=1), [1]위끝, [2]일반항
+    ED_NODE_INT          // [4] 정적분: [0]아래끝, [1]위끝, [2]피적분식, [3]적분변수
 } EditorNodeType;
 
 typedef EditorNodeType ENType;
@@ -185,7 +195,9 @@ typedef struct EditorNode {
 
     int cursor_offset;
     struct EditorNode* parent;
-    struct EditorNode* children[2];
+    struct EditorNode* children[4];
+    
+    int child_count;
     struct EditorNode* prev;
     struct EditorNode* next;
 } EditorNode;
@@ -193,23 +205,26 @@ typedef struct EditorNode {
 // 편집기 전체 세션 상태 (커서 위치 및 루트 관리)
 typedef struct {
     EditorNode* root;               // 전체 수식의 최상위 루트
-    EditorNode* current;            // 현재 커서가 머물고 있는 노드
-    int is_complete;                // 내부에 ED_NODE_PLACEHOLDER가 0개면 1, 남아있으면 0
+    EditorNode* current;          // 현재 커서가 머물고 있는 노드
+    EditorNode* sel_anchor;     // 마우스 드래그 시작 기준점 (NULL이면 선택 영역 없음)
+    int sel_anchor_offset;
+    int is_complete;                 // 내부에 ED_NODE_PLACEHOLDER가 0개면 1, 남아있으면 0
 } EditorState;
 
 // --- DLL 외부 공개 API ---
 CALCTECH_API EditorState* editor_create(void);
 CALCTECH_API void editor_free(EditorState* state);
-
 // 키 입력 처리 (일반 문자/구조 생성 및 방향키/삭제)
 CALCTECH_API void editor_insert_char(EditorState* state, char ch);
 CALCTECH_API void editor_insert_struct(EditorState* state, ENType struct_type);
 CALCTECH_API void editor_handle_key(EditorState* state, EditorKeyCode key);
-
 // 출력 직렬화 (1: 화면 렌더링용 LaTeX + 커서 마커, 2: 모듈 1A 전달용 일반 수식)
 CALCTECH_API void editor_to_latex(const EditorState* state, char* out_buf, size_t buf_size);
 CALCTECH_API int editor_to_plain_expr(const EditorState* state, char* out_buf, size_t buf_size);
-
+//마우스 선택&드래그
+CALCTECH_API void editor_drag_start(EditorState* state, double nx, double ny);
+CALCTECH_API void editor_drag_update(EditorState* state, double nx, double ny);
+CALCTECH_API void editor_click_at(EditorState* state, double nx, double ny);
 #pragma endregion
 
 #pragma region 모듈 II: 수치 해석 & 미적분 파트 

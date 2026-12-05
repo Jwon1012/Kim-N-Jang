@@ -1,14 +1,11 @@
 ﻿#include "CalcTech공용두꺼비집.h"
 //모듈1A: 일반 AST 생성 모듈
 #pragma region 예약어 관리부
-// 예약어 관리 빵틀 (밀가루고 뭐고 없는 쇠통 빵틀)
 typedef struct {
     const char* name; //예약어 text
     ASTNodeType type; //단일 인자 / 다중 인자
     int expected_args; //요구되는 인자 개수
 } KeywordSpec;
-
-// "어딘가(.c 파일)에 KEYWORD_TABLE과 KEYWORD_COUNT가 정의되어 있으니 갖다 쓰셈"
 extern const KeywordSpec KEYWORD_TABLE[]; // {"함수명", 노드타입, 인자개수}
 extern const int KEYWORD_COUNT;
 
@@ -54,7 +51,7 @@ const KeywordSpec KEYWORD_TABLE[] = {
 };
 const int KEYWORD_COUNT = sizeof(KEYWORD_TABLE) / sizeof(KEYWORD_TABLE[0]);
 
-// 1. keyword 탐색 함수
+// keyword 탐색 함수
 static const KeywordSpec* find_keyword(const char* text)
 {
     for (int i = 0; i < KEYWORD_COUNT; i++)
@@ -64,7 +61,7 @@ static const KeywordSpec* find_keyword(const char* text)
     return NULL;
 }
 
-// 2. 예약어 여부 검사 함수
+// 예약어 여부 검사 함수
 static int is_keyword(const char* str) { return find_keyword(str) != NULL; }
 #pragma endregion
 

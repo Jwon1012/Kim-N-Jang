@@ -1899,4 +1899,3 @@ void generate_curvature_array(
     }
 }
 #pragma endregion
-
