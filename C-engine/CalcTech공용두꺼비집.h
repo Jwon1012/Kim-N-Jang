@@ -155,7 +155,6 @@ typedef enum {
     ED_NODE_ROOT,         // 최상위 루트 컨테이너
     ED_NODE_PLACEHOLDER,  // 빈 슬롯 (□) - 커서가 들어갈 수 있는 빈칸
     ED_NODE_TEXT,         // 숫자, 변수, 일반 연산자 문자열 (예: "2x", "+", "sin")
-    ED_NODE_SYMBOL,      // 그리스 문자 및 상수 기호 노드 (pi, theta, inf 등)
     ED_NODE_FRAC,         // 분수: child[0] = 분자, child[1] = 분모
     ED_NODE_POW,          // 거듭제곱: child[0] = 밑, child[1] = 지수
     ED_NODE_SQRT,         // 제곱근: child[0] = 피개방수
@@ -197,7 +196,6 @@ typedef struct {
     EditorNode* current;            // 현재 커서가 머물고 있는 노드
     int is_complete;                // 내부에 ED_NODE_PLACEHOLDER가 0개면 1, 남아있으면 0
 } EditorState;
-
 
 // --- DLL 외부 공개 API ---
 CALCTECH_API EditorState* editor_create(void);

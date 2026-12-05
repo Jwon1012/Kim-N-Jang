@@ -10,66 +10,6 @@ static void replace_node_in_place(EditorNode* old_node, EditorNode* new_node);
 static void ed_append_str(char* buf, size_t buf_size, const char* str);
 static void serialize_node_to_latex(const EditorState* state, const EditorNode* node, char* buf, size_t buf_size);
 static void text_node_delete_char_before(EditorNode* node);
-static const SymbolSpec* find_greek_symbol(const char* word);
-static int check_and_transform_symbol(EditorState* state, EditorNode* node);
-#pragma endregion
-
-#pragma region 심볼치환 키워드 관리부
-typedef struct {
-    const char* keyword;   // 사용자가 입력하는 영문 스펠링
-    const char* latex_str; // 화면 미리보기용 LaTeX 코드
-    const char* plain_str; // 모듈 1A로 넘길 문자열
-} SymbolSpec;
-
-static const SymbolSpec GREEK_SYMBOL_TABLE[] = {
-    // 무한대 상수 (1A 호환)
-    { "inf",     "\\infty",   "inf" },
-
-    // 그리스 소문자 (1A의 gamma 함수와 충돌하는 소문자 gamma 제외)
-    { "alpha",   "\\alpha",   "alpha" },
-    { "beta",    "\\beta",    "beta" },
-    { "gamma",   "\\gamma",   "gamma" },
-    { "delta",   "\\delta",   "delta" },
-    { "epsilon", "\\epsilon", "epsilon" },
-    { "zeta",    "\\zeta",    "zeta" },
-    { "eta",     "\\eta",     "eta" },
-    { "theta",   "\\theta",   "theta" },
-    { "iota",    "\\iota",    "iota" },
-    { "kappa",   "\\kappa",   "kappa" },
-    { "lambda",  "\\lambda",  "lambda" },
-    { "mu",      "\\mu",      "mu" },
-    { "nu",      "\\nu",      "nu" },
-    { "xi",      "\\xi",      "xi" },
-    { "pi",      "\\pi",      "pi" },
-    { "rho",     "\\rho",     "rho" },
-    { "sigma",   "\\sigma",   "sigma" },
-    { "tau",     "\\tau",     "tau" },
-    { "upsilon", "\\upsilon", "upsilon" },
-    { "phi",     "\\phi",     "phi" },
-    { "chi",     "\\chi",     "chi" },
-    { "psi",     "\\psi",     "psi" },
-    { "omega",   "\\omega",   "omega" },
-
-    // 그리스 대문자
-    { "Delta",   "\\Delta",   "Delta" },
-    { "Theta",   "\\Theta",   "Theta" },
-    { "Lambda",  "\\Lambda",  "Lambda" },
-    { "Pi",      "\\Pi",      "Pi" },
-    { "Sigma",   "\\Sigma",   "Sigma" },
-    { "Phi",     "\\Phi",     "Phi" },
-    { "Psi",     "\\Psi",     "Psi" },
-    { "Omega",   "\\Omega",   "Omega" }
-};
-static const int GREEK_SYMBOL_COUNT = sizeof(GREEK_SYMBOL_TABLE) / sizeof(GREEK_SYMBOL_TABLE[0]);
-
-static const SymbolSpec* find_greek_symbol(const char* word) {
-    for (int i = 0; i < GREEK_SYMBOL_COUNT; i++) {
-        if (strcmp(word, GREEK_SYMBOL_TABLE[i].keyword) == 0) {
-            return &GREEK_SYMBOL_TABLE[i];
-        }
-    }
-    return NULL;
-}
 #pragma endregion
 
 #pragma region 내부 헬퍼 함수 (노드 생성/해제 및 동적 문자열 관리)
@@ -80,7 +20,7 @@ static EditorNode* create_editor_node(ENType type) {
     if (!node) return NULL;
 
     node->type = type;
-    if (type == ED_NODE_TEXT || type == ED_NODE_SYMBOL) {
+    if (type == ED_NODE_TEXT) {
         node->text_cap = 16;
         node->text = (char*)calloc(node->text_cap, sizeof(char));
         node->text_len = 0;
@@ -180,51 +120,11 @@ static void replace_node_in_place(EditorNode* old_node, EditorNode* new_node) {
     free_editor_node_recursive(old_node);
 }
 
-// 커서 바로 앞의 연속된 알파벳 단어를 검사해 그리스 문자 테이블과 일치하면 기호 노드로 교체
-static int check_and_transform_symbol(EditorState* state, EditorNode* node) {
-    if (!node || node->type != ED_NODE_TEXT || node->cursor_offset <= 0) return 0;
-
-    int end = node->cursor_offset;
-    int start = end;
-    while (start > 0 && isalpha((unsigned char)node->text[start - 1])) {
-        start--;
-    }
-
-    int word_len = end - start;
-    if (word_len < 2 || word_len > 15) return 0;
-
-    char word[16] = { 0 };
-    memcpy(word, node->text + start, word_len);
-
-    const SymbolSpec* spec = find_greek_symbol(word);
-    if (!spec) return 0;
-
-    // 기존 텍스트 노드에서 영문 스펠링 제거
-    memmove(node->text + start, node->text + end, node->text_len - end + 1);
-    node->text_len -= word_len;
-    node->cursor_offset = start;
-
-    // 새 기호 노드 생성 및 배치
-    EditorNode* sym_node = create_editor_node(ED_NODE_SYMBOL);
-    if (!sym_node) return 0;
-    strcpy_s(sym_node->text, sym_node->text_cap, spec->keyword);
-    sym_node->text_len = word_len;
-
-    if (node->text_len == 0) {
-        replace_node_in_place(node, sym_node);
-    }
-    else {
-        insert_node_after(node, sym_node);
-    }
-
-    state->current = sym_node;
-    return 1;
-}
 #pragma endregion
 
 #pragma region DLL 외부 공개 API (생성, 삽입, 커서 이동, 직렬화)
 
-EditorState* editor_create(void) {
+CALCTECH_API EditorState* editor_create(void) {
     EditorState* state = (EditorState*)calloc(1, sizeof(EditorState));
     if (!state) return NULL;
 
@@ -240,7 +140,7 @@ EditorState* editor_create(void) {
     return state;
 }
 
-void editor_free(EditorState* state) {
+CALCTECH_API void editor_free(EditorState* state) {
     if (!state) return;
     if (state->root) {
         free_editor_node_recursive(state->root);
@@ -249,7 +149,7 @@ void editor_free(EditorState* state) {
 }
 
 // 일반 문자/숫자/연산자 입력 처리
-void editor_insert_char(EditorState* state, char ch) {
+CALCTECH_API void editor_insert_char(EditorState* state, char ch) {
     if (!state || !state->current) return;
     EditorNode* cur = state->current;
 
@@ -273,27 +173,10 @@ void editor_insert_char(EditorState* state, char ch) {
     text_node_insert_char(text_node, ch);
     insert_node_after(cur, text_node);
     state->current = text_node;
-
-    // 4. 빈칸(Placeholder)에 첫 글자 입력 시
-    if (cur->type == ED_NODE_PLACEHOLDER) {
-        EditorNode* text_node = create_editor_node(ED_NODE_TEXT);
-        text_node_insert_char(text_node, ch);
-        replace_node_in_place(cur, text_node);
-        state->current = text_node;
-        check_and_transform_symbol(state, text_node); // [추가]
-        return;
-    }
-
-    // 5. 기존 텍스트 노드에 이어서 입력 시
-    if (cur->type == ED_NODE_TEXT) {
-        text_node_insert_char(cur, ch);
-        check_and_transform_symbol(state, cur); // [추가]
-        return;
-    }
 }
 
 // 구조 노드 삽입 (분수, 거듭제곱, 제곱근 등)
-void editor_insert_struct(EditorState* state, ENType struct_type) {
+CALCTECH_API void editor_insert_struct(EditorState* state, ENType struct_type) {
     if (!state || !state->current) return;
     EditorNode* cur = state->current;
 
@@ -320,7 +203,7 @@ void editor_insert_struct(EditorState* state, ENType struct_type) {
 }
 
 // 방향키 및 삭제 키 기본 이동 골격
-void editor_handle_key(EditorState* state, EditorKeyCode key) {
+CALCTECH_API void editor_handle_key(EditorState* state, EditorKeyCode key) {
     if (!state || !state->current) return;
     EditorNode* cur = state->current;
 
@@ -436,24 +319,6 @@ void editor_handle_key(EditorState* state, EditorKeyCode key) {
             state->current = survivor;
             if (survivor->type == ED_NODE_TEXT) survivor->cursor_offset = survivor->text_len;
         }
-
-        //4. 기호 노드 삭제
-        else if (cur->type == ED_NODE_SYMBOL) {
-            if (cur->prev) {
-                EditorNode* target = cur->prev;
-                target->next = cur->next;
-                if (cur->next) cur->next->prev = target;
-                cur->next = NULL;
-                free_editor_node_recursive(cur);
-                state->current = target;
-                if (target->type == ED_NODE_TEXT) target->cursor_offset = target->text_len;
-            }
-            else {
-                EditorNode* ph = create_editor_node(ED_NODE_PLACEHOLDER);
-                replace_node_in_place(cur, ph);
-                state->current = ph;
-            }
-        }
         break;
     default: break;
     }
@@ -541,11 +406,7 @@ static void serialize_node_to_latex(const EditorState* state, const EditorNode* 
         ed_append_str(buf, buf_size, "\\right)");
         if (state->current == node) ed_append_str(buf, buf_size, "|");
     }
-    else if (node->type == ED_NODE_SYMBOL) {
-        const SymbolSpec* spec = find_greek_symbol(node->text);
-        ed_append_str(buf, buf_size, spec ? spec->latex_str : node->text);
-        if (state->current == node) ed_append_str(buf, buf_size, "|");
-    }
+
     // 4. 같은 줄에 있는 다음 형제 노드(next) 연쇄 출력
     if (node->next) {
         serialize_node_to_latex(state, node->next, buf, buf_size);
@@ -595,10 +456,7 @@ static int serialize_node_to_plain(const EditorNode* node, char* buf, size_t buf
         if (!serialize_node_to_plain(node->children[0], buf, buf_size)) return 0;
         ed_append_str(buf, buf_size, ")");
     }
-    else if (node->type == ED_NODE_SYMBOL) {
-        const SymbolSpec* spec = find_greek_symbol(node->text);
-        ed_append_str(buf, buf_size, spec ? spec->plain_str : node->text);
-    }
+
     if (node->next) {
         return serialize_node_to_plain(node->next, buf, buf_size);
     }
@@ -614,3 +472,4 @@ int editor_to_plain_expr(const EditorState* state, char* out_buf, size_t buf_siz
 }
 
 #pragma endregion
+

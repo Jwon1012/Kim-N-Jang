@@ -41,7 +41,7 @@ const KeywordSpec KEYWORD_TABLE[] = {
     { "cosh",      NODE_FUNCTION,   1 },
     { "tanh",      NODE_FUNCTION,   1 },
     { "sqrt",      NODE_FUNCTION,   1 }, //제곱근 (0.5제곱으로 작성해도 무관)
-    {"Gamma", NODE_FUNCTION,    1}, //팩토리얼 함수
+    {"gamma", NODE_FUNCTION,    1}, //팩토리얼 함수
 
     // [2] 다중 인자 함수 및 대형 수학 연산자 (expected_args >= 2)
     { "frac",      NODE_SPECIAL_OP, 2 }, // args[0]: 분자, args[1]: 분모
@@ -205,7 +205,7 @@ void free_token_list(TokenList* list)
 #pragma region AST생성부
 
 // 연산자 우선순위 반환 (숫자가 클수록 먼저 계산)
-static int get_op_precedence(const ASTNode* node) {
+int get_op_precedence(const ASTNode* node) {
     if (node == NULL || node->type != NODE_BINARY_OP) return 99; // 숫자, 변수, 함수는 괄호 불필요
     if (strcmp(node->value, "=") == 0) return 0;
     if (strcmp(node->value, "+") == 0 || strcmp(node->value, "-") == 0) return 1;
@@ -561,7 +561,7 @@ static void append_str(char* buf, size_t max_len, const char* str)
 }
 
 // 필요 시 \left( ... \right) 로 감싸서 출력하는 도우미
-static void append_child_latex(const ASTNode* child, int parent_prec, int is_right_operand, char* out_buf, size_t max_len) {
+void append_child_latex(const ASTNode* child, int parent_prec, int is_right_operand, char* out_buf, size_t max_len) {
     if (child == NULL) return;
     int child_prec = get_op_precedence(child);
     // 자식 우선순위가 낮거나, 우변인데 우선순위가 같은 경우(예: a - (b + c), (a^b)^c) 괄호 부여
@@ -654,7 +654,7 @@ void ast_to_latex(const ASTNode* node, char* out_buf, size_t max_len)
             append_str(out_buf, max_len, "\\right)'");
             return;
         }
-        if (strcmp(node->value, "Gamma") == 0) {
+        if (strcmp(node->value, "gamma") == 0) {
             append_str(out_buf, max_len, "\\left(");
             ast_to_latex(node->left, out_buf, max_len);
             append_str(out_buf, max_len, "-1\\right)!");
