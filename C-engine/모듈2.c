@@ -16,10 +16,9 @@ static FDS build_central_diff_stencil(int order);
 static double apply_diff_stencil(const ASTNode* f, double a, const FDS* st);
 static double eval_taylor_poly(const TaylorResult* tr, double x);
 
-//IIA: C언어로 미분,적분 구현하기
-// AST 수식 평가기: 트리를 후위 순회하며 x 대입 결과(double) 반환
-// 첫번째 인자는 자판기의 내용물, 두번째 인자는 자판기에 넣을 동전
-// 최종적으로는 계산된 결과라는 음료수를 밷어내는 함수
+//2A: C언어로 미분,적분 구현하기
+
+// 1. 1A에서 받은 AST를 연산 가능한 형태로 변환
 double eval_ast(const ASTNode* node, double x)
 {
     if (node == NULL) return NAN;
@@ -90,9 +89,8 @@ double eval_ast(const ASTNode* node, double x)
         if (strcmp(fn, "sinh") == 0) return sinh(v);
         if (strcmp(fn, "cosh") == 0) return cosh(v);
         if (strcmp(fn, "tanh") == 0) return tanh(v);
-
         //etc.
-        if (strcmp(fn, "gamma") == 0) return tgamma(v);
+        if (strcmp(fn, "Gamma") == 0) return tgamma(v);
         return NAN;
     }
 
@@ -155,13 +153,14 @@ double eval_nth_derivative_safe(const ASTNode* f, double x, int order) {
     if (!f || order < 0) return NAN;
     if (order == 0) return eval_ast(f, x);
 
-    // 돋보기 배율 결정
+    // 돋보기 배율 결정, 횟수가 커질수록 부동소수점 오차가 크게 증가
     const long double LDBL_EPS = 1e-16L;
     double h = (double)powl(LDBL_EPS, 1.0L / (long double)(order + 2));
     if (h < 1e-7) h = 1e-7;
     if (h > 1e-2) h = 1e-2;
 
-    // 1계 ~ 4계 중심 차분 고밀도 스텐실, 함수를 따로 정의하는게 아닌 한번에 계산 (테일러 급수 PIP용 오차 최소화)
+    // 1계 ~ 4계 중심 차분 고밀도 스텐실
+    // 중앙차분법 공식에다가 그대로 적용
     if (order == 1) {
         long double fm2 = eval_ast(f, x - 2.0 * h);
         long double fm1 = eval_ast(f, x - h);
@@ -193,7 +192,8 @@ double eval_nth_derivative_safe(const ASTNode* f, double x, int order) {
         return (double)((fm2 - 4.0L * fm1 + 6.0L * f0 - 4.0L * fp1 + fp2) / (h * h * h * h));
     }
 
-    // 5계 이상 재귀 호출 시에도 차수별 최적 스텝 유지
+    // 5계 이상 재귀 호출 시에도 차수별 최적 스텝 유지 
+    // 위의 분기를 제거해도 재귀로 문제없이 실행할 수는 있지만 3계 이상 미분의 정밀도가 크게 저하됨
     double h_high = 1e-2;
     return (eval_nth_derivative_safe(f, x + h_high, order - 1)
         - eval_nth_derivative_safe(f, x - h_high, order - 1)) / (2.0 * h_high);
@@ -229,7 +229,6 @@ double num_integrate(const ASTNode* root, double a, double b, int steps)
 }
 
 // 4. [메인 커널] 2000개 격자 일괄 계산 및 배열 패킹
-// Python이라는 주문처에서 갖고온 박스에 계산된 결과값(double 데이터)을 파파박 꽃아 넣어주는 공장
 void sample_calculus_arrays(
     const ASTNode* root, //모듈I이 만든 수식 트리
     double x_min, //x축 시작점

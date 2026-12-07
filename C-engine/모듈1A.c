@@ -159,7 +159,7 @@ TokenList tokenize(const char* expr) {
             continue;
         }
 
-        // [규칙 G - 추가] 다중 인자 구분용 쉼표 ','
+        // [규칙 G] 다중 인자 구분용 쉼표 ','
         if (*p == ',')
         {
             char buf[2] = { *p++, '\0' };
@@ -221,7 +221,7 @@ static ASTNode * create_ast_node(ASTNodeType type, const char* value)
     strncpy_s(node->value, sizeof(node->value), value, _TRUNCATE);
 
     node->left = NULL; node->right = NULL;
-    node->arg_count = 0; //반드시 0으로 초기화! (미초기화 시 쓰레기 값으로 크래시 발생)
+    node->arg_count = 0; //반드시 0으로 초기화 (미초기화 시 쓰레기 값으로 크래시 발생)
 
     for (int i = 0; i < 4; i++) node->args[i] = NULL;
     return node;

@@ -14,9 +14,7 @@ matplotlib.use("QtAgg")
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 
-
 # region 1. C 엔진 (CalcTechCProject.dll - 모듈 1B) 바인딩
-# ※ CalcTech공용두꺼비집.h의 enum 순서와 반드시 일치해야 합니다.
 
 ED_KEY_LEFT      = 1
 ED_KEY_RIGHT     = 2
@@ -75,11 +73,6 @@ def _bind_editor_signatures(dll: ctypes.CDLL) -> None:
     dll.editor_click_at.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.c_double]
     dll.editor_click_at.restype = None
 
-    dll.editor_drag_start.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.c_double]
-    dll.editor_drag_start.restype = None
-
-    dll.editor_drag_update.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.c_double]
-    dll.editor_drag_update.restype = None
 # endregion
 
 # region 2. 모듈 5B 독립형 WYSIWYG 수식 편집기 위젯
@@ -93,64 +86,40 @@ class FormulaEditorWidget(QWidget):
         super().__init__(parent)
         self.dll = dll
         self.ed_state = self.dll.editor_create()
-        self.text_artist = None #그려진 수식 객체를 담을 변수
-        self.is_dragging = False
-        self.drag_start_px = None
-        self.drag_cur_px = None
+        self.text_artist = None
+        self.is_all_selected = False  # Ctrl+A 전체 선택 상태
 
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.installEventFilter(self)
 
-
         self._init_ui()
         self.canvas.mpl_connect("button_press_event", self._on_canvas_click)
-        self.canvas.mpl_connect("motion_notify_event", self._on_canvas_drag)
-        self.canvas.mpl_connect("button_release_event", self._on_canvas_release)
         self.refresh_preview()
 
-    def _calc_norm_coords(self, event):
-        if event.inaxes != self.ax or self.text_artist is None:
-            return None
-        renderer = self.canvas.get_renderer()
-        bbox = self.text_artist.get_window_extent(renderer=renderer)
-        if bbox.width <= 0 or bbox.height <= 0:
-            return None
-        nx = max(0.0, min(1.0, (event.x - bbox.x0) / bbox.width))
-        mid_y = (bbox.y0 + bbox.y1) * 0.5
-        ny = max(-1.0, min(1.0, (event.y - mid_y) / (bbox.height * 0.5)))
-        return nx, ny
+    def get_clean_latex(self) -> str:
+        raw = self.get_raw_latex()
+        return raw.replace("|", "").replace("\\square", "{}")
 
     def _on_canvas_click(self, event):
         self.setFocus()
-        if event.button != 1:
-            return
-        coords = self._calc_norm_coords(event)
-        if not coords:
-            return
-        self.is_dragging = True
-        self.drag_start_px = event.x
-        self.drag_cur_px = event.x
-        self.dll.editor_drag_start(self.ed_state, coords[0], coords[1])
-        self.refresh_preview()
-
-    def _on_canvas_drag(self, event):
-        if not self.is_dragging:
-            return
-        coords = self._calc_norm_coords(event)
-        if not coords:
-            return
-        self.drag_cur_px = event.x
-        self.dll.editor_drag_update(self.ed_state, coords[0], coords[1])
-        self.refresh_preview()
-
-    def _on_canvas_release(self, event):
-        if event.button == 1 and self.is_dragging:
-            self.is_dragging = False
-            if self.drag_start_px is not None and abs(event.x - self.drag_start_px) < 4:
-                self.drag_start_px = None
-                self.drag_cur_px = None
+        self.is_all_selected = False
+        if event.button != 1 or event.inaxes != self.ax or self.text_artist is None:
             self.refresh_preview()
-       
+            return
+
+        renderer = self.canvas.get_renderer()
+        bbox = self.text_artist.get_window_extent(renderer=renderer)
+        if bbox.width <= 0 or bbox.height <= 0:
+            self.refresh_preview()
+            return
+
+        nx = max(0.0, min(1.0, (event.x - bbox.x0) / bbox.width))
+        mid_y = (bbox.y0 + bbox.y1) * 0.5
+        ny = max(-1.0, min(1.0, (event.y - mid_y) / (bbox.height * 0.5)))
+
+        self.dll.editor_click_at(self.ed_state, nx, ny)
+        self.refresh_preview()
+    
     def _init_ui(self):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -217,34 +186,26 @@ class FormulaEditorWidget(QWidget):
         self.ax.axis("off")
 
         try:
-            #반환되는 Text Artist 객체를 self.text_artist에 저장
             self.text_artist = self.ax.text(
                 0.03, 0.5, f"${render_latex}$",
                 color="#ffffff", fontsize=20,
                 va="center", ha="left", transform=self.ax.transAxes
             )
-            # 드래그 선택 영역 파란색 반투명 하이라이트 표시 (수식 bbox 내부로 제한)
-            if self.drag_start_px is not None and self.drag_cur_px is not None:
-                if abs(self.drag_cur_px - self.drag_start_px) >= 4 and self.text_artist is not None:
-                    self.canvas.draw()  # 최신 text_artist의 정확한 픽셀 크기 계산
-                    renderer = self.canvas.get_renderer()
-                    bbox = self.text_artist.get_window_extent(renderer=renderer)
 
-                    # 드래그 시작/끝 X 좌표를 실제 수식 글자 범위 [bbox.x0, bbox.x1] 안으로 클램핑
-                    px0 = max(bbox.x0, min(bbox.x1, self.drag_start_px))
-                    px1 = max(bbox.x0, min(bbox.x1, self.drag_cur_px))
+            if self.is_all_selected and self.text_artist is not None:
+                self.canvas.draw()
+                renderer = self.canvas.get_renderer()
+                bbox = self.text_artist.get_window_extent(renderer=renderer)
+                if bbox.width > 0 and bbox.height > 0:
+                    inv = self.ax.transAxes.inverted()
+                    ax_x0, ax_y0 = inv.transform((bbox.x0, bbox.y0))
+                    ax_x1, ax_y1 = inv.transform((bbox.x1, bbox.y1))
+                    self.ax.axvspan(
+                        ax_x0, ax_x1,
+                        ymin=max(0.0, ax_y0), ymax=min(1.0, ax_y1),
+                        transform=self.ax.transAxes,
+                        color="#264f78", alpha=0.55, zorder=0)
 
-                    if abs(px1 - px0) >= 2:
-                        inv = self.ax.transAxes.inverted()
-                        ax_x0, ax_y0 = inv.transform((min(px0, px1), bbox.y0))
-                        ax_x1, ax_y1 = inv.transform((max(px0, px1), bbox.y1))
-
-                        self.ax.axvspan(
-                            ax_x0, ax_x1,
-                            ymin=max(0.0, ax_y0), ymax=min(1.0, ax_y1),
-                            transform=self.ax.transAxes,
-                            color="#264f78", alpha=0.55, zorder=0
-                        )
             self.canvas.draw_idle()
         except Exception:
             self.text_artist = None
@@ -258,8 +219,17 @@ class FormulaEditorWidget(QWidget):
                 va="center", ha="left", transform=self.ax.transAxes
             )
             self.canvas.draw_idle()
-    # PyQt6가 방향키/Tab으로 포커스를 뺏어가지 못하도록 최우선 가로채기
+    # eventFilter: Qt가 Ctrl+A / Ctrl+C 단축키를 가로채지 못하도록 최우선 확보
     def eventFilter(self, obj, event):
+        if obj is self and event.type() == QEvent.Type.ShortcutOverride:
+            if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                if event.key() in (Qt.Key.Key_A, Qt.Key.Key_C):
+                    event.accept()
+                    return True
+            if event.key() in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete,
+                               Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down):
+                event.accept()
+                return True
         if obj is self and event.type() == QEvent.Type.KeyPress:
             self._handle_key_event(event)
             return True
@@ -267,6 +237,36 @@ class FormulaEditorWidget(QWidget):
 
     def _handle_key_event(self, event):
         key = event.key()
+        mods = event.modifiers()
+
+        # 1. Ctrl + A: 수식 전체 선택
+        if (mods & Qt.KeyboardModifier.ControlModifier) and key == Qt.Key.Key_A:
+            self.is_all_selected = True
+            self.refresh_preview()
+            return
+
+        # 2. Ctrl + C: 커서('|')를 제거한 순수 LaTeX 코드를 클립보드에 복사
+        if (mods & Qt.KeyboardModifier.ControlModifier) and key == Qt.Key.Key_C:
+            clean_latex = self.get_clean_latex()
+            QApplication.clipboard().setText(clean_latex)
+            return
+
+        # 3. 전체 선택 상태에서 Backspace/Delete -> 즉시 전체 초기화
+        if self.is_all_selected and key in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
+            self.is_all_selected = False
+            self.reset_editor()
+            return
+
+        # 4. 전체 선택 상태에서 새 문자나 구조(F1~F4) 입력 -> 기존 수식 비우고 새로 입력
+        if self.is_all_selected:
+            is_char = bool(event.text() and len(event.text()) == 1 and 32 <= ord(event.text()) <= 126)
+            is_struct_key = key in (Qt.Key.Key_F1, Qt.Key.Key_F2, Qt.Key.Key_F3, Qt.Key.Key_F4)
+            if is_char or is_struct_key:
+                self.is_all_selected = False
+                self.reset_editor()
+            elif key in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_Tab):
+                # 방향키를 누르면 전체 선택만 해제하고 커서 이동 진행
+                self.is_all_selected = False
 
         if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             out_buf = ctypes.create_string_buffer(1024)
@@ -281,7 +281,6 @@ class FormulaEditorWidget(QWidget):
         if key == Qt.Key.Key_Escape:
             self.reset_editor()
             return
-
         if key == Qt.Key.Key_Backspace:
             self.dll.editor_handle_key(self.ed_state, ED_KEY_BACKSPACE)
         elif key == Qt.Key.Key_Left:

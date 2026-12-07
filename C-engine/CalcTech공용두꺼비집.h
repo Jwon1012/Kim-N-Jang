@@ -31,17 +31,17 @@
 #define MAX_CRITICAL_POINTS 64
 #define MAX_REGIONS 128
 
-// 경계선 종류 식별 코드 (for 파생함수 IA)
+// 경계선 종류 식별 코드 (for 파생함수 1A)
 #define BOUND_FUNC   1  // 원함수 y = f(x)
 #define BOUND_TAN    2  // 접선   y = g_t(x)
 #define BOUND_X_AXIS 3  // x축    y = 0
 
-// 정적분 정의 함수 패턴 식별 코드 (for 파생함수 IB)
+// 정적분 정의 함수 패턴 식별 코드 (for 파생함수 1B)
 #define DEF_INT_FIXED_START  1  //g(x) = ∫_a^x f(t) dt  (시작점 a 고정)
 #define DEF_INT_SLIDING_WIN  2  // g(x) = ∫_x^(x+h) f(t) dt (폭 h 구간 이동)
 #define DEF_INT_SYMMETRIC    3  //g(x) = ∫_(a-x)^(a+x) f(t) dt (a 기준 대칭 확장)
 
-//테일러 급수 최대 미분 횟수 (for 파생함수 VIII)
+//테일러 급수 최대 미분 횟수 (for 파생함수8)
 #define MAX_TAYLOR_DEGREE 14
 // 모듈 III 동적 축 스케일링 및 특징점 식별 코드
 #define SCALE_AUTO_UNION  0  // f ∪ g 통합 유효 치역 자동 맞춤 (기본값)
@@ -219,11 +219,9 @@ CALCTECH_API void editor_insert_char(EditorState* state, char ch);
 CALCTECH_API void editor_insert_struct(EditorState* state, ENType struct_type);
 CALCTECH_API void editor_handle_key(EditorState* state, EditorKeyCode key);
 // 출력 직렬화 (1: 화면 렌더링용 LaTeX + 커서 마커, 2: 모듈 1A 전달용 일반 수식)
-CALCTECH_API void editor_to_latex(const EditorState* state, char* out_buf, size_t buf_size);
+CALCTECH_API int editor_to_latex(const EditorState* state, char* out_buf, size_t buf_size);
 CALCTECH_API int editor_to_plain_expr(const EditorState* state, char* out_buf, size_t buf_size);
 //마우스 선택&드래그
-CALCTECH_API void editor_drag_start(EditorState* state, double nx, double ny);
-CALCTECH_API void editor_drag_update(EditorState* state, double nx, double ny);
 CALCTECH_API void editor_click_at(EditorState* state, double nx, double ny);
 #pragma endregion
 
