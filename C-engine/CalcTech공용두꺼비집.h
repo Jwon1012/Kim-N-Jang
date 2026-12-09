@@ -102,7 +102,7 @@ typedef struct ASTNode {
     char value[32];          // 값 또는 연산자 텍스트 ("2", "x", "+", "/" 등)
     struct ASTNode* left;    // 왼쪽 자식 노드 포인터
     struct ASTNode* right;   // 오른쪽 자식 노드 포인터
-    struct ASTNode* args[4]; //다중 인자 저장용 포인터 배열
+    struct ASTNode* args[8]; //다중 인자 저장용 포인터 배열
     int arg_count; //실제 들어온 인자 개수
 } ASTNode;
 
@@ -168,7 +168,9 @@ typedef enum {
     ED_NODE_DIFF,        // [3] 라이프니츠 미분: [0]피미분식, [1]변수, [2]차수
     ED_NODE_LIM,         // [3] 극한: [0]변수, [1]목표값, [2]극한식
     ED_NODE_SUM,         // [3] 시그마 급수: [0]아래끝(k=1), [1]위끝, [2]일반항
-    ED_NODE_INT          // [4] 정적분: [0]아래끝, [1]위끝, [2]피적분식, [3]적분변수
+    ED_NODE_INT,          // [4] 정적분: [0]아래끝, [1]위끝, [2]피적분식, [3]적분변수
+    ED_NODE_RESTRICTED,   // [2] 1구간 정의역 제한: [0]수식, [1]조건식
+    ED_NODE_PIECEWISE     // [4/6/8] 조각적 정의 함수 (2~4구간): [2i]수식, [2i+1]조건식
 } EditorNodeType;
 
 typedef EditorNodeType ENType;
@@ -195,7 +197,7 @@ typedef struct EditorNode {
 
     int cursor_offset;
     struct EditorNode* parent;
-    struct EditorNode* children[4];
+    struct EditorNode* children[8];
     
     int child_count;
     struct EditorNode* prev;
@@ -209,6 +211,7 @@ typedef struct {
     EditorNode* sel_anchor;     // 마우스 드래그 시작 기준점 (NULL이면 선택 영역 없음)
     int sel_anchor_offset;
     int is_complete;                 // 내부에 ED_NODE_PLACEHOLDER가 0개면 1, 남아있으면 0
+    int pending_bracket;        // '[' 입력 직후 구간 개수(2~4) 입력 대기 상태 플래그 for 구간별 함수 정의
 } EditorState;
 
 // --- DLL 외부 공개 API ---
@@ -218,11 +221,15 @@ CALCTECH_API void editor_free(EditorState* state);
 CALCTECH_API void editor_insert_char(EditorState* state, char ch);
 CALCTECH_API void editor_insert_struct(EditorState* state, ENType struct_type);
 CALCTECH_API void editor_handle_key(EditorState* state, EditorKeyCode key);
+CALCTECH_API void editor_insert_piecewise(EditorState* state, int pieces);
+
 // 출력 직렬화 (1: 화면 렌더링용 LaTeX + 커서 마커, 2: 모듈 1A 전달용 일반 수식)
-CALCTECH_API int editor_to_latex(const EditorState* state, char* out_buf, size_t buf_size);
+CALCTECH_API void editor_to_latex(const EditorState* state, char* out_buf, size_t buf_size);
 CALCTECH_API int editor_to_plain_expr(const EditorState* state, char* out_buf, size_t buf_size);
+
 //마우스 선택&드래그
 CALCTECH_API void editor_click_at(EditorState* state, double nx, double ny);
+
 #pragma endregion
 
 #pragma region 모듈 II: 수치 해석 & 미적분 파트 

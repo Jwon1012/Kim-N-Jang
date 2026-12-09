@@ -1,5 +1,6 @@
 import os
 import sys
+import re
 import ctypes
 from pathlib import Path
 
@@ -31,8 +32,7 @@ ED_NODE_PAREN = 7
 
 def load_calctech_dll() -> ctypes.CDLL:
     # 1. 현재 실행 중인 파이썬 파일(.py) 위치를 기준으로 레포지토리 루트 계산
-    # 예: Kim-N-Jang/Experimented/모듈5B.py -> parents[1] == Kim-N-Jang
-    repo_root = Path(__file__).resolve().parents[1]
+    repo_root = Path(__file__).resolve().parent
 
     # 2. Visual Studio가 실제로 DLL을 뱉어내는 '단일 원본 폴더'만 지정
     dll_path = repo_root / "C-engine" / "x64" / "Debug" / "CalcTechCProject.dll"
@@ -64,6 +64,9 @@ def _bind_editor_signatures(dll: ctypes.CDLL) -> None:
     dll.editor_handle_key.argtypes = [ctypes.c_void_p, ctypes.c_int]
     dll.editor_handle_key.restype = None
 
+    dll.editor_insert_piecewise.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    dll.editor_insert_piecewise.restype = None
+
     dll.editor_to_latex.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]
     dll.editor_to_latex.restype = None
 
@@ -75,7 +78,7 @@ def _bind_editor_signatures(dll: ctypes.CDLL) -> None:
 
 # endregion
 
-# region 2. 모듈 5B 독립형 WYSIWYG 수식 편집기 위젯
+# 2. 모듈 5B 독립형 WYSIWYG 수식 편집기 위젯
 # ※WYSIWYG: What You See Is What You Get의 줄임말
 # 추후 모듈 5A에 그대로 끼워 넣을 수 있도록 캡슐화
 class FormulaEditorWidget(QWidget):
@@ -179,8 +182,9 @@ class FormulaEditorWidget(QWidget):
     def refresh_preview(self):
         raw_latex = self.get_raw_latex()
         # Matplotlib mathtext는 \square 대신 \Box를 지원하므로 시각 전용 치환
-        render_latex = raw_latex.replace("\\square", "\\Box")
-
+        render_latex = raw_latex.replace("\\square", "[|]")
+        if not render_latex.strip():
+            render_latex = "[|]"
         self.ax.clear()
         self.ax.set_facecolor("#1e1e1e")
         self.ax.axis("off")
@@ -206,7 +210,7 @@ class FormulaEditorWidget(QWidget):
                         transform=self.ax.transAxes,
                         color="#264f78", alpha=0.55, zorder=0)
 
-            self.canvas.draw_idle()
+            self.canvas.draw()
         except Exception:
             self.text_artist = None
             # 괄호 닫힘 전 중간 입력 상태 등에서 mathtext 파싱이 일시 실패할 때의 안전 폴백
@@ -216,7 +220,8 @@ class FormulaEditorWidget(QWidget):
             self.ax.text(
                 0.03, 0.5, raw_latex,
                 color="#ffb86c", fontsize=14, family="Consolas",
-                va="center", ha="left", transform=self.ax.transAxes
+                va="center", ha="left", transform=self.ax.transAxes,
+                parse_math=False
             )
             self.canvas.draw_idle()
     # eventFilter: Qt가 Ctrl+A / Ctrl+C 단축키를 가로채지 못하도록 최우선 확보
@@ -311,8 +316,6 @@ class FormulaEditorWidget(QWidget):
             self.dll.editor_free(self.ed_state)
             self.ed_state = None
         super().closeEvent(event)
-
-# endregion
 
 # 3. 단독 실행 테스트 윈도우
 class Module5BSandboxWindow(QMainWindow):

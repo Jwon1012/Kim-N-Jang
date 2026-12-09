@@ -6,7 +6,8 @@ import os
 import platform
 import subprocess
 import sys
-
+from pathlib import path
+import 모듈5B
 import numpy as np
 from PyQt6.QtCore import QPointF, QRectF, Qt
 from PyQt6.QtGui import (

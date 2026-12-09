@@ -1,53 +1,57 @@
 ﻿#include "CalcTech공용두꺼비집.h"
 //모듈1A: 일반 AST 생성 모듈
-#pragma region 예약어 관리부
+#pragma region 예약어 & 은닉 함수 관리부
 typedef struct {
     const char* name; //예약어 text
     ASTNodeType type; //단일 인자 / 다중 인자
     int expected_args; //요구되는 인자 개수
+    int max_args;        // 최대 허용 인자 개수 (for 조건별 함수)
 } KeywordSpec;
+
 extern const KeywordSpec KEYWORD_TABLE[]; // {"함수명", 노드타입, 인자개수}
 extern const int KEYWORD_COUNT;
 
 //모듈I: 사용자가 입력한 수식을 AST로 변환하기
 const KeywordSpec KEYWORD_TABLE[] = {
     // [0] 상수 키워드 (expected_args = 0, 자식 노드 없음)
-    { "inf",       NODE_NUMBER,     0 }, // 무한대 (\infty)
-    { "infty",     NODE_NUMBER,     0 }, // LaTeX 표기용 무한대
-    { "pi",        NODE_NUMBER,     0 }, // 원주율 (\pi)
+    { "inf",       NODE_NUMBER,     0, 0 }, // 무한대 (\infty)
+    { "infty",     NODE_NUMBER,     0, 0 }, // LaTeX 표기용 무한대
+    { "pi",        NODE_NUMBER,     0, 0 }, // 원주율 (\pi)
 
     // [1] 단일 인자 함수 (expected_args = 1)
-    { "exp",       NODE_FUNCTION,   1 }, // Exponential
-    { "ln",        NODE_FUNCTION,   1 }, // 자연로그
-    { "log",       NODE_FUNCTION,   1 }, // 상용로그
-    { "abs",       NODE_FUNCTION,   1 }, // 절댓값 (\left| x \right|)
-    { "prime",     NODE_FUNCTION,   1 }, // 뉴턴/라그랑주 미분 (f'(x))
-    { "sin",       NODE_FUNCTION,   1 },
-    { "cos",       NODE_FUNCTION,   1 },
-    { "tan",       NODE_FUNCTION,   1 },
-    { "sec",       NODE_FUNCTION,   1 }, //삼각함수의 역수
-    { "csc",       NODE_FUNCTION,   1 },
-    { "cot",       NODE_FUNCTION,   1 },
-    { "asin",      NODE_FUNCTION,   1 }, //역삼각함수
-    { "acos",      NODE_FUNCTION,   1 },
-    { "atan",      NODE_FUNCTION,   1 },
-    { "asec",      NODE_FUNCTION,   1 },
-    { "acsc",      NODE_FUNCTION,   1 },
-    { "acot",      NODE_FUNCTION,   1 },
-    { "sinh",      NODE_FUNCTION,   1 }, //쌍곡선함수
-    { "cosh",      NODE_FUNCTION,   1 },
-    { "tanh",      NODE_FUNCTION,   1 },
-    { "sqrt",      NODE_FUNCTION,   1 }, //제곱근 (0.5제곱으로 작성해도 무관)
-    {"gamma", NODE_FUNCTION,    1}, //팩토리얼 함수
+    { "exp",       NODE_FUNCTION,   1, 1 }, // Exponential
+    { "ln",        NODE_FUNCTION,   1, 1 }, // 자연로그
+    { "log",       NODE_FUNCTION,   1, 1 }, // 상용로그
+    { "abs",       NODE_FUNCTION,   1, 1 }, // 절댓값 (\left| x \right|)
+    { "prime",     NODE_FUNCTION,   1, 1 }, // 뉴턴/라그랑주 미분 (f'(x))
+    { "sin",       NODE_FUNCTION,   1, 1 },
+    { "cos",       NODE_FUNCTION,   1, 1 },
+    { "tan",       NODE_FUNCTION,   1, 1},
+    { "sec",       NODE_FUNCTION,   1, 1}, //삼각함수의 역수
+    { "csc",       NODE_FUNCTION,   1, 1},
+    { "cot",       NODE_FUNCTION,   1, 1},
+    { "asin",      NODE_FUNCTION,   1, 1}, //역삼각함수
+    { "acos",      NODE_FUNCTION,   1, 1},
+    { "atan",      NODE_FUNCTION,   1, 1},
+    { "asec",      NODE_FUNCTION,   1, 1},
+    { "acsc",      NODE_FUNCTION,   1, 1},
+    { "acot",      NODE_FUNCTION,   1, 1},
+    { "sinh",      NODE_FUNCTION,   1, 1}, //쌍곡선함수
+    { "cosh",      NODE_FUNCTION,   1, 1},
+    { "tanh",      NODE_FUNCTION,   1, 1},
+    { "sqrt",      NODE_FUNCTION,   1, 1}, //제곱근 (0.5제곱으로 작성해도 무관)
+    {"gamma", NODE_FUNCTION,    1, 1}, //팩토리얼 함수
 
     // [2] 다중 인자 함수 및 대형 수학 연산자 (expected_args >= 2)
-    { "frac",      NODE_SPECIAL_OP, 2 }, // args[0]: 분자, args[1]: 분모
-    { "logbase",   NODE_SPECIAL_OP, 2 }, // args[0]: 밑, args[1]: 진수
-    { "indef_int", NODE_SPECIAL_OP, 2 }, // args[0]: 피적분함수, args[1]: 적분변수 (부정적분)
-    { "diff",      NODE_SPECIAL_OP, 3 }, // args[0]: 피미분식, args[1]: 변수, args[2]: 미분횟수 (라이프니츠)
-    { "lim",       NODE_SPECIAL_OP, 3 }, // args[0]: 변수, args[1]: 목표값, args[2]: f(x)
-    { "sum",       NODE_SPECIAL_OP, 4 }, // args[0]: 변수, args[1]: 시작값, args[2]: 끝값, args[3]: 일반항
-    { "int",       NODE_SPECIAL_OP, 4 }  // args[0]: 아래끝, args[1]: 위끝, args[2]: 피적분함수, args[3]: 적분변수
+    { "frac",      NODE_SPECIAL_OP, 2, 2 }, // args[0]: 분자, args[1]: 분모
+    { "logbase",   NODE_SPECIAL_OP, 2, 2 }, 
+    { "indef_int", NODE_SPECIAL_OP, 2, 2 }, 
+    { "diff",      NODE_SPECIAL_OP, 3 , 3}, // args[0]: 피미분식, args[1]: 변수, args[2]: 미분횟수 (라이프니츠)
+    { "lim",       NODE_SPECIAL_OP,3, 3 }, 
+    { "sum",       NODE_SPECIAL_OP, 4, 4 },
+    { "int",       NODE_SPECIAL_OP, 4, 4 }, 
+    { "piecewise", NODE_SPECIAL_OP, 2, 8 },  // args[0]: 아래끝, args[1]: 위끝, args[2]: 피적분함수, args[3]: 적분변수
+    { "restrict", NODE_SPECIAL_OP, 2, 2 }  // args[0]: 아래끝, args[1]: 위끝, args[2]: 피적분함수, args[3]: 적분변수
 };
 const int KEYWORD_COUNT = sizeof(KEYWORD_TABLE) / sizeof(KEYWORD_TABLE[0]);
 
@@ -63,6 +67,13 @@ static const KeywordSpec* find_keyword(const char* text)
 
 // 예약어 여부 검사 함수
 static int is_keyword(const char* str) { return find_keyword(str) != NULL; }
+
+// 파서 표현 함수군
+//parse_additive -> parse_comparison -> parse_expression
+static ASTNode* parse_comparison(Parser* p);
+static ASTNode* parse_additive(Parser* p);
+
+static void append_str(char* out_buf, size_t max_len, const char* str);
 #pragma endregion
 
 #pragma region 토큰 리스트 생성부
@@ -119,29 +130,50 @@ TokenList tokenize(const char* expr) {
         {
             char buf[256] = { 0 };
             int idx = 0;
-            while (isalpha((unsigned char)*p) && idx < 255) buf[idx++] = *p++; // <-- idx++ 가 아니라 그냥 idx!
+            while ((isalpha((unsigned char)*p) || *p == '_') && idx < 255) buf[idx++] = *p++;
             buf[idx] = '\0';
 
-            // 예약어면 반드시 TOKEN_KEYWORD로 등록!
             if (is_keyword(buf)) add_token(&list, TOKEN_KEYWORD, buf);
+            else if (strcmp(buf, "and") == 0) add_token(&list, TOKEN_OPERATOR, "&");
+            else if (strcmp(buf, "or") == 0)  add_token(&list, TOKEN_OPERATOR, "|");
             else
             {
                 for (int i = 0; i < idx; i++)
                 {
+                    if (buf[i] == '_') continue;
                     char single_var[2] = { buf[i], '\0' };
                     add_token(&list, TOKEN_VARIABLE, single_var);
                 }
             }
             continue;
         }
+#pragma region [규칙 D] 이항연산자 기호 처리
+        
+        // 2글자 비교/논리 연산자 (<=, >=, ==, !=, &&, ||)
+        if ((*p == '&' && *(p + 1) == '&') || (*p == '|' && *(p + 1) == '|')) {
+            char buf[2] = { *p, '\0' };
+            add_token(&list, TOKEN_OPERATOR, buf);
+            p += 2;
+            continue;
+        }
 
-        // [규칙 D] 사칙연산자 및 거듭제곱 기호 처리
-        if (*p == '+' || *p == '-' || *p == '*' || *p == '/' || *p == '^' || *p == '=')
-        {
+        //1글자 연산자 검사
+        if ((*p == '<' || *p == '>' || *p == '=' || *p == '!') && *(p + 1) == '=') {
+            char buf[3] = { *p, *(p + 1), '\0' };
+            add_token(&list, TOKEN_OPERATOR, buf);
+            p += 2;
+            continue;
+        }
+
+
+        if (*p == '+' || *p == '-' || *p == '*' || *p == '/' || *p == '^' || 
+            *p == '=' || *p == '<' || *p == '>' || *p == '&' || *p == '|') {
             char buf[2] = { *p++, '\0' };
             add_token(&list, TOKEN_OPERATOR, buf);
             continue;
         }
+
+#pragma endregion
 
         // [규칙 E] 여는 괄호 '('
         if (*p == '(')
@@ -208,6 +240,11 @@ int get_op_precedence(const ASTNode* node) {
     if (strcmp(node->value, "+") == 0 || strcmp(node->value, "-") == 0) return 1;
     if (strcmp(node->value, "*") == 0 || strcmp(node->value, "/") == 0) return 2;
     if (strcmp(node->value, "^") == 0) return 3;
+    if (strcmp(node->value, "|") == 0) return -3;
+    if (strcmp(node->value, "&") == 0) return -2;
+    if (strcmp(node->value, "<") == 0 || strcmp(node->value, ">") == 0 ||
+        strcmp(node->value, "<=") == 0 || strcmp(node->value, ">=") == 0 ||
+        strcmp(node->value, "==") == 0 || strcmp(node->value, "!=") == 0) return -1;
     return 99;
 }
 
@@ -223,7 +260,7 @@ static ASTNode * create_ast_node(ASTNodeType type, const char* value)
     node->left = NULL; node->right = NULL;
     node->arg_count = 0; //반드시 0으로 초기화 (미초기화 시 쓰레기 값으로 크래시 발생)
 
-    for (int i = 0; i < 4; i++) node->args[i] = NULL;
+    for (int i = 0; i < sizeof(node->args)/sizeof(node->args[0]); i++) node->args[i] = NULL;
     return node;
 }
 
@@ -341,7 +378,7 @@ static ASTNode* parse_factor(Parser* p)
                 break;
             }
 
-            if (node->arg_count < spec->expected_args && node->arg_count < 4)
+            if (node->arg_count < spec->expected_args && node->arg_count < 8)
             {
                 if (spec->type == NODE_FUNCTION)
                 {
@@ -418,10 +455,9 @@ static ASTNode* parse_term(Parser* p)
 }
 
 // 4. [우선순위 1] 덧셈 및 뺄셈 연산자 ( + , - ) 처리 [파서의 진입점]
-ASTNode* parse_expression(Parser* p)
+static ASTNode* parse_additive(Parser* p)
 {
     ASTNode* left = parse_term(p);
-
     Token* t = peek(p);
     while (t != NULL && t->type == TOKEN_OPERATOR &&
         (strcmp(t->text, "+") == 0 || strcmp(t->text, "-") == 0))
@@ -434,11 +470,50 @@ ASTNode* parse_expression(Parser* p)
         left = op_node;
         t = peek(p);
     }
+    return left;
+}
+
+static ASTNode* parse_comparison(Parser* p)
+{
+    ASTNode* left = parse_additive(p);
+    Token* t = peek(p);
+    while (t != NULL && t->type == TOKEN_OPERATOR &&
+        (strcmp(t->text, "<") == 0 || strcmp(t->text, ">") == 0 ||
+            strcmp(t->text, "<=") == 0 || strcmp(t->text, ">=") == 0 ||
+            strcmp(t->text, "==") == 0 || strcmp(t->text, "!=") == 0))
+    {
+        Token* op_token = advance(p);
+        ASTNode* right = parse_additive(p);
+        ASTNode* op_node = create_ast_node(NODE_BINARY_OP, op_token->text);
+        op_node->left = left;
+        op_node->right = right;
+        left = op_node;
+        t = peek(p);
+    }
+    return left;
+}
+
+ASTNode* parse_expression(Parser* p)
+{
+    ASTNode* left = parse_comparison(p);
+    Token* t = peek(p);
+
+    while (t != NULL && t->type == TOKEN_OPERATOR &&
+        (strcmp(t->text, "&") == 0 || strcmp(t->text, "|") == 0))
+    {
+        Token* op_token = advance(p);
+        ASTNode* right = parse_comparison(p);
+        ASTNode* op_node = create_ast_node(NODE_BINARY_OP, op_token->text);
+        op_node->left = left;
+        op_node->right = right;
+        left = op_node;
+        t = peek(p);
+    }
 
     if (t != NULL && t->type == TOKEN_OPERATOR && strcmp(t->text, "=") == 0)
     {
         Token* op_token = advance(p);
-        ASTNode* right = parse_expression(p); // 우변 전체를 재귀로 파싱
+        ASTNode* right = parse_expression(p);
         ASTNode* op_node = create_ast_node(NODE_BINARY_OP, op_token->text);
         op_node->left = left;
         op_node->right = right;
@@ -550,7 +625,6 @@ void print_ast_tree(ASTNode* root)
 #pragma region LaTeX 코드 생성
 
 // [내부 도우미 함수] 버퍼 오버플로우를 막으면서 안전하게 문자열을 이어 붙이는 함수
-static void append_str(char* out_buf, size_t max_len, const char* str);
 static void append_str(char* buf, size_t max_len, const char* str) 
 {
     if (buf == NULL || str == NULL) return;
@@ -582,8 +656,7 @@ void ast_to_latex(const ASTNode* node, char* out_buf, size_t max_len)
         else append_str(out_buf, max_len, node->value);
         return;
     }
-
-    // 2. 이항 연산자 (+, -, *, /, ^, =) 및 단항 음수 (-x)
+    // 2. 이항 연산자 (+, -, *, /, ^, =, <, |) 및 단항 음수 (-x)
     if (node->type == NODE_BINARY_OP)
     {
         if (strcmp(node->value, "/") == 0)
@@ -608,6 +681,18 @@ void ast_to_latex(const ASTNode* node, char* out_buf, size_t max_len)
             append_child_latex(node->left, 2, 0, out_buf, max_len);
             append_str(out_buf, max_len, " \\cdot ");
             append_child_latex(node->right, 2, 0, out_buf, max_len);
+        }
+        else if (strcmp(node->value, "<=") == 0 || strcmp(node->value, ">=") == 0 ||
+            strcmp(node->value, "!=") == 0 || strcmp(node->value, "&") == 0 ||
+            strcmp(node->value, "|") == 0)
+        {
+            ast_to_latex(node->left, out_buf, max_len);
+            if (strcmp(node->value, "<=") == 0)      append_str(out_buf, max_len, " \\le ");
+            else if (strcmp(node->value, ">=") == 0) append_str(out_buf, max_len, " \\ge ");
+            else if (strcmp(node->value, "!=") == 0) append_str(out_buf, max_len, " \\ne ");
+            else if (strcmp(node->value, "&") == 0)  append_str(out_buf, max_len, " \\text{ and } ");
+            else if (strcmp(node->value, "|") == 0)  append_str(out_buf, max_len, " \\text{ or } ");
+            ast_to_latex(node->right, out_buf, max_len);
         }
         else
         {
@@ -665,11 +750,32 @@ void ast_to_latex(const ASTNode* node, char* out_buf, size_t max_len)
         append_str(out_buf, max_len, "\\right)");
         return;
     }
-
-    // 4. 다중 인자 미적분 연산자 (lim, sum, int)
+    // 4. 다중 인자 미적분 연산자 (lim, sum, int) & 분기 연산자
     if (node->type == NODE_SPECIAL_OP) 
     {
-        if (strcmp(node->value, "lim") == 0 && node->arg_count == 3) 
+        // 함수 분기 연산자
+        if (strcmp(node->value, "restrict") == 0 && node->arg_count == 2)
+        {
+            ast_to_latex(node->args[0], out_buf, max_len);
+            append_str(out_buf, max_len, " \\; \\left(");
+            ast_to_latex(node->args[1], out_buf, max_len);
+            append_str(out_buf, max_len, "\\right)");
+        }
+        else if (strcmp(node->value, "piecewise") == 0 && node->arg_count >= 2)
+        {
+            append_str(out_buf, max_len, "\\left\\{ \\begin{array}{ll} ");
+            for (int i = 0; i + 1 < node->arg_count; i += 2)
+            {
+                if (i > 0) append_str(out_buf, max_len, " \\\\ ");
+                ast_to_latex(node->args[i], out_buf, max_len);
+                append_str(out_buf, max_len, ", & ");
+                ast_to_latex(node->args[i + 1], out_buf, max_len);
+            }
+            append_str(out_buf, max_len, " \\end{array} \\right.");
+        }
+        
+        // 다중 인자 미적분 연산자
+        else if (strcmp(node->value, "lim") == 0 && node->arg_count == 3) 
         {
             append_str(out_buf, max_len, "\\lim_{");
             ast_to_latex(node->args[0], out_buf, max_len);
