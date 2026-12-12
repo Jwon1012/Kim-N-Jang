@@ -174,17 +174,14 @@ static bool get_valid_y_bounds(double* y_arr, int count, double x_range, double*
     for (int i = 0; i < count; i++) {
         double y = y_arr[i];
 
-        // 1. NAN이나 INF 제외
-        if (isnan(y) || isinf(y)) continue;
+        if (isnan(y) || isinf(y) || fabs(y) > 1e6) continue;
 
-        // 2. 수직 점근선 감지 및 마스킹 (tan(πx), 1/x 등)
-        // 이전 점과 부호가 반대이면서 기울기 변화가 비정상적으로 폭발하는 경우
+        // 수직 점근선 감지 (부호 반전 + 급격한 기울기 폭발)
         if (i > 0 && !isnan(y_arr[i - 1]) && !isinf(y_arr[i - 1])) {
             double prev_y = y_arr[i - 1];
             double dy = fabs(y - prev_y);
-            // 부호가 바뀌었고, 화면 x폭 대비 y 변화량이 극단적으로 크면 점근선으로 간주
             if ((y * prev_y < 0.0) && (dy / dx > 1000.0) && (fabs(y) > 50.0 || fabs(prev_y) > 50.0)) {
-                y_arr[i] = NAN; // 그래프가 수직으로 찢어지지 않게 데이터 자체를 끊어줌!
+                y_arr[i] = NAN;
                 continue;
             }
         }
@@ -197,16 +194,28 @@ static bool get_valid_y_bounds(double* y_arr, int count, double x_range, double*
         return false;
     }
 
-    // 3. 이상치(Tail) 절단: 상·하위 3% 극단 꼬리(점근선 부근 솟구침 등) 제거
     qsort(valid_vals, valid_cnt, sizeof(double), compare_doubles);
 
+    // 1. 사분위수(Q1: 25%, Q3: 75%) 및 IQR 계산 -> 최대 25% 점근선 폭발 방어
+    double q1 = valid_vals[(int)(valid_cnt * 0.25)];
+    double q3 = valid_vals[(int)(valid_cnt * 0.75)];
+    double iqr = q3 - q1;
+    if (iqr < 1.0) iqr = 1.0; // 평탄한 함수(sin, 상수 등) 보호
+
+    double fence_low = q1 - 3.0 * iqr;
+    double fence_high = q3 + 3.0 * iqr;
+
+    // 2. 기존 3%~97% 백분위와 IQR 울타리 중 더 안정적인 쪽 채택
     int low_idx = (int)(valid_cnt * 0.03);
     int high_idx = (int)(valid_cnt * 0.97);
     if (high_idx >= valid_cnt) high_idx = valid_cnt - 1;
-    if (low_idx > high_idx)    low_idx = 0;
+    if (low_idx > high_idx) low_idx = 0;
 
-    *out_low = valid_vals[low_idx];
-    *out_high = valid_vals[high_idx];
+    double p_low = valid_vals[low_idx];
+    double p_high = valid_vals[high_idx];
+
+    *out_low = (p_low < fence_low) ? fence_low : p_low;
+    *out_high = (p_high > fence_high) ? fence_high : p_high;
 
     free(valid_vals);
     return true;
@@ -736,10 +745,13 @@ int extract_graph_keypoints(
         double b = a + dx;
         double root = 0.0;
 
-        // (a) X절편: f(x) = 0
+        // (a) X절편: f(x) = 0 (점근선 한쪽 접근 e^(-214) 오탐 차단: 좌우 부호 교차 또는 극솟값 접촉만 허용)
         if (refine_root_hybrid(f_root, NULL, a, b, 0, &root)) {
             double y_chk = eval_ast(f_root, root);
-            if (!isnan(y_chk) && fabs(y_chk) < 1e-6) { // 점근선 부호 반전 오탐 차단
+            double yl = eval_ast(f_root, root - 1e-4);
+            double yr = eval_ast(f_root, root + 1e-4);
+            bool crosses_zero = (!isnan(yl) && !isnan(yr) && (yl * yr <= 0.0) && fabs(yl) < 1.0 && fabs(yr) < 1.0);
+            if (!isnan(y_chk) && fabs(y_chk) < 1e-7 && crosses_zero) {
                 push_keypoint(out_points, &count, max_points, KP_X_INTERCEPT, root, 0.0);
             }
         }
@@ -763,28 +775,68 @@ int extract_graph_keypoints(
             }
         }
 
-        // (c) 변곡점: f''(x) = 0 (전후 2계 도함수 부호 반전 + 노이즈 임계값 확인)
+        // (c) 변곡점: f''(x) = 0 (평탄 구간 부동소수점 노이즈 방지를 위해 곡률 변화량 임계값 강화)
         if (refine_root_hybrid(f_root, NULL, a, b, 2, &root)) {
             double snap = round(root * 10.0) / 10.0;
             if (fabs(root - snap) < 1e-6) root = snap;
 
             bool is_hole = false;
             double y_inf = eval_with_singularity_guard(f_root, root, &is_hole);
-            double d2_left = eval_target_func(f_root, NULL, root - 1e-3, 2);
-            double d2_right = eval_target_func(f_root, NULL, root + 1e-3, 2);
+            double d2_left = eval_target_func(f_root, NULL, root - 2e-3, 2);
+            double d2_right = eval_target_func(f_root, NULL, root + 2e-3, 2);
 
             if (!is_hole && !isnan(y_inf) && !isinf(y_inf) &&
-                fabs(d2_left) > 1e-6 && fabs(d2_right) > 1e-6 &&
+                fabs(d2_left) > 1e-3 && fabs(d2_right) > 1e-3 &&
+                fabs(d2_left - d2_right) > 2e-3 &&
                 (d2_left * d2_right < 0.0)) {
                 push_keypoint(out_points, &count, max_points, KP_INFLECTION, root, y_inf);
             }
         }
-        // (d) 두 함수의 교점: f(x) - g(x) = 0
-        if (g_root && refine_root_hybrid(f_root, g_root, a, b, 3, &root)) {
-            double y_int = eval_ast(f_root, root);
-            double g_int = eval_ast(g_root, root);
-            if (!isnan(y_int) && !isnan(g_int) && fabs(y_int - g_int) < 1e-6) {
-                push_keypoint(out_points, &count, max_points, KP_INTERSECTION, root, y_int);
+        
+        // (d) 두 함수의 교점: h(x) = f(x) - g(x) = 0
+        if (g_root != NULL) {
+            double h_a = eval_ast(f_root, a) - eval_ast(g_root, a);
+            double h_b = eval_ast(f_root, b) - eval_ast(g_root, b);
+            double dh_a = eval_target_func(f_root, NULL, a, 1) - eval_target_func(g_root, NULL, a, 1);
+            double dh_b = eval_target_func(f_root, NULL, b, 1) - eval_target_func(g_root, NULL, b, 1);
+
+            // 1) 일반 교차 교점 (h(a)*h(b) <= 0)
+            if (isfinite(h_a) && isfinite(h_b) && (h_a * h_b <= 0.0)) {
+                double lo = a, hi = b;
+                for (int it = 0; it < 50; it++) {
+                    double mid = 0.5 * (lo + hi);
+                    double hm = eval_ast(f_root, mid) - eval_ast(g_root, mid);
+                    if (!isfinite(hm)) break;
+                    if (h_a * hm <= 0.0) { hi = mid; h_b = hm; }
+                    else { lo = mid; h_a = hm; }
+                }
+                double rx = 0.5 * (lo + hi);
+                double snap = round(rx * 10.0) / 10.0;
+                if (fabs(rx - snap) < 1e-6) rx = snap;
+                double fy = eval_ast(f_root, rx);
+                double gy = eval_ast(g_root, rx);
+                if (isfinite(fy) && isfinite(gy) && fabs(fy - gy) < 1e-5) {
+                    push_keypoint(out_points, &count, max_points, KP_INTERSECTION, rx, fy);
+                }
+            }
+            // 2) 접하는 교점 (h'(a)*h'(b) <= 0 이면서 h(rx) ≈ 0)
+            else if (isfinite(dh_a) && isfinite(dh_b) && (dh_a * dh_b <= 0.0)) {
+                double lo = a, hi = b;
+                for (int it = 0; it < 50; it++) {
+                    double mid = 0.5 * (lo + hi);
+                    double dhm = eval_target_func(f_root, NULL, mid, 1) - eval_target_func(g_root, NULL, mid, 1);
+                    if (!isfinite(dhm)) break;
+                    if (dh_a * dhm <= 0.0) { hi = mid; dh_b = dhm; }
+                    else { lo = mid; dh_a = dhm; }
+                }
+                double rx = 0.5 * (lo + hi);
+                double snap = round(rx * 10.0) / 10.0;
+                if (fabs(rx - snap) < 1e-6) rx = snap;
+                double fy = eval_ast(f_root, rx);
+                double gy = eval_ast(g_root, rx);
+                if (isfinite(fy) && isfinite(gy) && fabs(fy - gy) < 1e-5) {
+                    push_keypoint(out_points, &count, max_points, KP_INTERSECTION, rx, fy);
+                }
             }
         }
 
