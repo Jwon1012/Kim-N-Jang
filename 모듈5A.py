@@ -1802,10 +1802,20 @@ class CalcTechEngine:
                 scale.y_tick_step = (scale.y_max - scale.y_min) / 8.0
 
         if scale_target == 2:
-            y_mid = 0.5 * (scale.y_min + scale.y_max)
+            x_span = max(scale.x_max - scale.x_min, 1e-6)
             plot_w = max(canvas_width_px - 96, 100)
             plot_h = max(int(canvas_width_px * 0.56) - 92, 100)
-            half_y = 0.5 * (scale.x_max - scale.x_min) * (plot_h / plot_w)
+            half_y = 0.5 * x_span * (plot_h / plot_w)
+
+            # 가능하면 원점(0, 0)이 화면 중앙에 오도록 고정
+            # (함수가 전부 0보다 훨씬 위나 아래에만 있을 때만 최소/최대 쪽으로 살짝 이동)
+            if scale.y_min <= 0.0 <= scale.y_max:
+                y_mid = 0.0
+            elif scale.y_min > 0.0:
+                y_mid = 0.0 if scale.y_min <= half_y else (scale.y_min + half_y * 0.5)
+            else:
+                y_mid = 0.0 if scale.y_max >= -half_y else (scale.y_max - half_y * 0.5)
+
             scale.y_min = y_mid - half_y
             scale.y_max = y_mid + half_y
             scale.y_tick_step = scale.x_tick_step
