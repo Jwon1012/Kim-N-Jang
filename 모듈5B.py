@@ -32,22 +32,20 @@ ED_NODE_POW   = 6
 ED_NODE_PAREN = 7
 
 
-def load_calctech_dll() -> ctypes.CDLL:
-    # 1. 현재 실행 중인 파이썬 파일(.py) 위치를 기준으로 레포지토리 루트 계산
-    repo_root = Path(__file__).resolve().parent
-
-    # 2. Visual Studio가 실제로 DLL을 뱉어내는 '단일 원본 폴더'만 지정
-    dll_path = repo_root / "C-engine" / "x64" / "Debug" / "CalcTechCProject.dll"
-
-    if not dll_path.exists():
-        raise FileNotFoundError(f"VS 빌드 출력물을 찾을 수 없습니다: {dll_path}")
-
-    # 3. Windows DLL 검색 경로에 해당 빌드 폴더를 직접 등록 (복붙 불필요)
-    os.add_dll_directory(str(dll_path.parent))
-
-    dll = ctypes.CDLL(str(dll_path))
-    _bind_editor_signatures(dll)
-    print(dll_path)
+def load_calctech_dll():
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.join(base_dir, "CalcTechCProject.dll"),                                    # 1순위: 모듈5A/5B와 같은 폴더 (제출용)
+        os.path.join(base_dir, "C-engine", "x64", "Debug", "CalcTechCProject.dll"),        # 2순위: VS Debug 빌드 출력물
+        os.path.join(base_dir, "C-engine", "x64", "Release", "CalcTechCProject.dll"),      # 3순위: VS Release 빌드 출력물
+    ]
+    dll_path = next((p for p in candidates if os.path.exists(p)), None)
+    if dll_path is None:
+        raise FileNotFoundError(
+            "CalcTechCProject.dll을 찾을 수 없습니다. 확인한 경로:\n" + "\n".join(candidates)
+        )
+    dll = ctypes.CDLL(dll_path)
+    _bind_editor_signatures(dll)  # ← 이 한 줄이 핵심! (64비트 포인터 타입 바인딩)
     return dll
 
 def _bind_editor_signatures(dll: ctypes.CDLL) -> None:
