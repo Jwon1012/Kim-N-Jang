@@ -7,37 +7,18 @@ import os
 import platform
 import subprocess
 import sys
-from pathlib import Path
+from dataclasses import dataclass, field
 from 모듈5B import FormulaEditorWidget, load_calctech_dll
 import numpy as np
-from PyQt6.QtCore import QPointF, QRectF, Qt
+from PyQt6.QtCore import QPoint, QPointF, QRectF, Qt, QEvent, QTimer
 from PyQt6.QtGui import (
-    QBrush,
-    QColor,
-    QFont,
-    QPainter,
-    QPainterPath,
-    QPen,
-    QPolygonF,
-)
+    QBrush, QColor, QFont, QKeyEvent,
+    QPainter, QPainterPath, QPen, QPolygonF,)
 from PyQt6.QtWidgets import (
-    QApplication,
-    QCheckBox,
-    QComboBox,
-    QFormLayout,
-    QGroupBox,
-    QHBoxLayout,
-    QLabel,
-    QLineEdit,
-    QMainWindow,
-    QMessageBox,
-    QPushButton,
-    QSlider,
-    QSplitter,
-    QTextEdit,
-    QVBoxLayout,
-    QWidget,
-    QTabWidget)
+    QApplication, QCheckBox, QComboBox, QFormLayout, QGroupBox, QHBoxLayout,
+    QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
+    QPushButton, QSlider, QSplitter, QTextEdit, QVBoxLayout, QWidget,
+    QSizePolicy, QSpinBox, QDoubleSpinBox)
 
 try:
     import sympy as sp
@@ -55,15 +36,52 @@ try:
     HAS_SYMPY = True
 except ImportError:
     HAS_SYMPY = False
-except ImportError:
-    HAS_SYMPY = False
 
 def _parse_calc_expr(expr_str: str, local_syms: dict):
-    return parse_expr(expr_str.strip(), local_dict=local_syms, transformations=_CALC_TRANSFORMS)
-# 1. C 구조체 및 열거형 매핑 ("CalcTech공용두꺼비집.h" 기준)
+    merged_locals = {
+        "frac": lambda a, b: a / b,
+        "root": lambda n, x: x ** (sp.Integer(1) / n),
+        "logbase": lambda base, val: sp.log(val, base),
+        "int": lambda a, b, body, var: sp.integrate(body, (var, a, b)),
+        "indef_int": lambda body, var: sp.integrate(body, var),
+        "diff": lambda body, var, order=1: sp.diff(body, var, int(order)),
+        "sum": lambda var, start, end, body: sp.summation(body, (var, start, end)),
+        "prod": lambda var, start, end, body: sp.product(body, (var, start, end)),
+        **local_syms,
+    }
+    return parse_expr(
+        expr_str.strip(),
+        local_dict=merged_locals,
+        transformations=_CALC_TRANSFORMS,
+    )
+def _safe_sym_to_float(val_sym) -> float:
+    try:
+        # Fresnel/특수함수 또는 이상적분 결과도 수치 적분으로 한 번 더 시도
+        num_expr = sp.N(val_sym, 15)
+        if num_expr.is_real and num_expr.is_number:
+            return float(num_expr)
+        return float("nan")
+    except (TypeError, ValueError):
+        return float("nan")
+def _limit_to_float(val_sym) -> float:
+    if val_sym == sp.oo:
+        return float("inf")
+    if val_sym == -sp.oo:
+        return float("-inf")
+    if val_sym.is_finite:
+        return _safe_sym_to_float(sp.N(val_sym, 15))
+    return float("nan")
+def _format_envelope_expr(expr) -> str:
+    s = str(expr)
+    # 1. SymPy의 자연로그 log(...) -> ln(...) 변환
+    s = re.sub(r'\blog\(', 'ln(', s)
+    # 2. Abs(...) -> |...| 변환 (단일 인자 기준)
+    s = re.sub(r'\bAbs\(([^()]+(?:\([^()]*\)[^()]*)*)\)', r'|\1|', s)
+    return s
+
+# region 1. C 구조체 및 열거형 매핑 ("CalcTech공용두꺼비집.h" 기준)
 class ASTNode(Structure):
     pass
-
 class ScaleOption(Structure):
     _fields_ = [
         ("x_unit_mode", c_int),
@@ -71,7 +89,6 @@ class ScaleOption(Structure):
         ("include_origin_y", c_bool),
         ("target_ticks", c_int),
     ]
-
 class AScale(Structure):
     _fields_ = [
         ("x_min", c_double),
@@ -83,15 +100,13 @@ class AScale(Structure):
         ("resolved_pi_x", c_int),
         ("is_1to1_locked", c_int),
     ]
-
 class GraphKeyPoint(Structure):
     _fields_ = [
-        ("type", c_int),  # 0:X절편, 1:Y절편, 2:극대, 3:극소, 4:변곡, 5:교점, 6:Hole
         ("x", c_double),
         ("y", c_double),
+        ("type", c_int),  # 0:X절편, 1:Y절편, 2:극대, 3:극소, 4:변곡, 5:교점, 6:Hole
         ("label", c_char * 64),
     ]
-
 class GAsymp(Structure):
     _fields_ = [
         ("type", c_int),  # 0:VERTICAL, 1:HORIZONTAL, 2:OBLIQUE, 3:CURVILINEAR
@@ -101,7 +116,6 @@ class GAsymp(Structure):
         ("final_residual", c_double),
         ("equation", c_char * 96),
     ]
-
 KP_TYPE_STYLES = {
     0: ("X절편", "#2ca02c", "circle"),
     1: ("Y절편", "#9467bd", "square"),
@@ -111,40 +125,31 @@ KP_TYPE_STYLES = {
     5: ("교점", "#e377c2", "star"),
     6: ("특이점(Hole)", "#7f7f7f", "hole"),
 }
-
 DERIVATIVE_MODES = [
     "I. 접선 영역 넓이 S(t)",
     "II. 정적분 변화량 g(x)",
     "III. 접선 절편·삼각형 넓이",
-    "IV. 합성함수 f(g(x)) 개형",
-    "V. 연쇄 도함수 f → f' → f''",
-    "VI. 평균값 정리 & 경사하강법",
-    "VII. 곡선 길이 s(x) vs 현",
-    "VIII. 뉴턴-랩슨 교점 궤적",
-    "IX. 테일러 급수 근사 & 오차",
-    "X. 역함수 투영 & 곡률·접촉원",
+    "IV. 연쇄 도함수 f → f' → f''",
+    "V. 평균값 정리 & 경사하강법",
+    "VI. 곡선 길이 s(x) vs 현",
+    "VII. 테일러 급수 근사 & 오차",
+    "VIII. 역함수 투영 & 곡률·접촉원",
 ]
+# endregion
 
-# 2. 무리수·초월수 기호 복원기 & π 분수 눈금 포맷터
+# region 2. 무리수.초월수 기호 복원기 & π 분수 눈금 포맷터
 def restore_symbolic_irrational(val: float, eps: float = 1e-7) -> str:
     if val is None or math.isnan(val) or math.isinf(val):
         return "NaN"
     if abs(val) < eps:
         return "0"
 
+    # 1. 정수 판별
     r_int = round(val)
     if abs(val - r_int) < eps:
         return f"{int(r_int)}"
 
-    for q in range(2, 101):
-        p_dbl = round(val * q)
-        if abs(val - p_dbl / q) < eps:
-            p = int(p_dbl)
-            g = math.gcd(p, q)
-            p //= g
-            rq = q // g
-            return f"{p}" if rq == 1 else f"{p}/{rq}"
-
+    # 2. π의 유리수 배수 판별 (분모 100 유리수 근사보다 우선)
     pi_ratio = val / math.pi
     for q in range(1, 25):
         p_dbl = round(pi_ratio * q)
@@ -157,51 +162,51 @@ def restore_symbolic_irrational(val: float, eps: float = 1e-7) -> str:
                 return "π" if p == 1 else ("-π" if p == -1 else f"{p}π")
             return f"π/{rq}" if p == 1 else (f"-π/{rq}" if p == -1 else f"{p}π/{rq}")
 
+    # 3. 순수 제곱근 √(d) 판별 (제곱 시 오차 2√d 배 증폭 보정)
     sq = val * val
     r_sq = round(sq)
-    if 2 <= r_sq <= 200 and abs(sq - r_sq) < eps:
+    if 2 <= r_sq <= 200 and abs(sq - r_sq) < eps * 3.0:
         d = int(r_sq)
         if math.isqrt(d) ** 2 != d:
             return f"{'-' if val < 0 else ''}√({d})"
 
-    for q in range(1, 13):
-        for d in range(2, 61):
-            if any(d % (k * k) == 0 for k in range(2, math.isqrt(d) + 1)):
+    # 4. 일반 유리수 판별 (무리수 오탐 방지를 위해 오차 상한 1e-6 제한)
+    rat_eps = min(eps, 1e-6)
+    for q in range(2, 101):
+        p_dbl = round(val * q)
+        if abs(val - p_dbl / q) < rat_eps:
+            p = int(p_dbl)
+            g = math.gcd(p, q)
+            p //= g
+            rq = q // g
+            return f"{p}" if rq == 1 else f"{p}/{rq}"
+
+    # 5. 기호 복원 불가 시 소수점 문자열 반환 (restore_exact_symbol의 e, π 조합 탐색과 연계)
+    return f"{val:.6f}"
+def _split_top_level_eq(s: str) -> list[str]:
+    """괄호 밖(최상위 레벨)의 단일 '='를 기준으로 식을 분리해 리스트로 반환합니다."""
+    if not s or not s.strip():
+        return []
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    n = len(s)
+
+    for i, ch in enumerate(s):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif ch == "=" and depth == 0:
+            prev_ch = s[i - 1] if i > 0 else ""
+            next_ch = s[i + 1] if i + 1 < n else ""
+            if prev_ch in "=!<>:" or next_ch == "=":
                 continue
-            sq_d = math.sqrt(d)
-            p_plus = round(val * q - sq_d)
-            if abs(val - (p_plus + sq_d) / q) < 1e-9:
-                p = int(p_plus)
-                if p == 0:
-                    return f"√({d})" if q == 1 else f"√({d})/{q}"
-                return f"{p} + √({d})" if q == 1 else f"({p} + √({d}))/{q}"
+            parts.append(s[start:i].strip())
+            start = i + 1
 
-            p_minus = round(val * q + sq_d)
-            if abs(val - (p_minus - sq_d) / q) < 1e-9:
-                p = int(p_minus)
-                if p == 0:
-                    return f"-√({d})" if q == 1 else f"-√({d})/{q}"
-                return f"{p} - √({d})" if q == 1 else f"({p} - √({d}))/{q}"
-
-    for a in range(-5, 6):
-        if a == 0:
-            continue
-        b = round(val - a * math.e)
-        if abs(b) <= 10 and abs(val - (a * math.e + b)) < eps:
-            a_str = "e" if a == 1 else ("-e" if a == -1 else f"{a}e")
-            if abs(b) < eps:
-                return a_str
-            return f"{a_str} {'+' if b > 0 else '-'} {int(abs(b))}"
-
-    for n in range(2, 31):
-        ln_n = math.log(n)
-        if abs(val - ln_n) < eps:
-            return f"ln({n})"
-        if abs(val + ln_n) < eps:
-            return f"-ln({n})"
-
-    return f"{val:.5f}"
-
+    parts.append(s[start:].strip())
+    return parts
 def restore_exact_symbol(val: float) -> str:
     if not math.isfinite(val):
         return str(val)
@@ -221,70 +226,614 @@ def restore_exact_symbol(val: float) -> str:
                         num_str = term if q == 0 else (f"{term} + {q}" if q > 0 else f"{term} - {abs(q)}")
                         return f"({num_str})/{denom}"
     return base
+def _parse_calc_func_def(raw_expr: str) -> tuple[str, str, str] | None:
+    """예: 'f(x) = x^2 + 1' 또는 's(t) = sin(t) + 2t' -> ('f', 'x', 'x^2 + 1')"""
+    s = _normalize_constants(raw_expr.strip())
+    parts = _split_top_level_eq(s)
+    if len(parts) != 2:
+        return None
+    lhs, rhs = parts[0].strip(), parts[1].strip()
+    m = re.fullmatch(r"([a-zA-Z])\s*\(\s*([a-zA-Z])\s*\)", lhs)
+    if not m or not rhs:
+        return None
+    fname, param = m.group(1), m.group(2)
+    if fname in RESERVED_TOKENS or param in RESERVED_TOKENS:
+        return None
+    return fname, param, rhs
+def _expand_user_funcs(expr_str: str, func_defs: dict[str, tuple[str, str]], local_syms: dict) -> str:
+    """수식 내 f(arg), f'(arg) 호출을 정의된 함수식으로 치환 (예: f(k) -> ((k)^2 + 1))"""
+    if not func_defs:
+        return expr_str
 
-def evaluate_calculator_input(raw_expr: str, ref_meta: dict | None = None):
-    s = raw_expr.strip()
-    local_syms = {"e": sp.E, "pi": sp.pi, "ln": sp.log}
+    s = expr_str
+    for _ in range(4):  # 중첩 호출 f(g(x)) 지원
+        changed = False
+        for fname, (param, body) in func_defs.items():
+            # 1) 도함수 호출 f'(arg) 치환
+            pat_prime = re.compile(rf"\b{re.escape(fname)}'\s*\(")
+            m_p = pat_prime.search(s)
+            if m_p:
+                open_idx = m_p.end() - 1
+                depth, close_idx = 0, -1
+                for idx in range(open_idx, len(s)):
+                    if s[idx] == "(":
+                        depth += 1
+                    elif s[idx] == ")":
+                        depth -= 1
+                        if depth == 0:
+                            close_idx = idx
+                            break
+                if close_idx != -1:
+                    arg_str = s[open_idx + 1:close_idx].strip()
+                    p_sym = sp.Symbol(param)
+                    d_sym = sp.diff(_parse_calc_expr(body.replace("^", "**"), {**local_syms, param: p_sym}), p_sym)
+                    d_body = str(d_sym).replace("**", "^")
+                    sub_body = re.sub(rf"\b{re.escape(param)}\b", f"({arg_str})", d_body)
+                    s = s[:m_p.start()] + f"({sub_body})" + s[close_idx + 1:]
+                    changed = True
+                    break
 
-    # 1. 정적분: int(a, b, integrand, dx)
-    m_int = re.fullmatch(r"int\(\s*([^,]+)\s*,\s*([^,]+)\s*,\s*(.+?)\s*,\s*d?([a-zA-Z])\s*\)", s)
-    if m_int:
-        a_val = float(sp.N(_parse_calc_expr(m_int.group(1), local_syms)))
-        b_val = float(sp.N(_parse_calc_expr(m_int.group(2), local_syms)))
-        integrand_raw = m_int.group(3).strip()
-        var_name = m_int.group(4)
-
-        var_sym = sp.Symbol(var_name)
-        expr_sym = _parse_calc_expr(integrand_raw, {**local_syms, var_name: var_sym})
-        exact_val = float(sp.N(sp.integrate(expr_sym, (var_sym, a_val, b_val)), 15))
-        return {
-            "kind": "integral",
-            "numeric": exact_val,
-            "symbolic": restore_exact_symbol(exact_val),
-            "plot_expr": f"{integrand_raw}",
-            "indep_var": var_name,
-            "int_bounds": (a_val, b_val),
+            # 2) 일반 함수 호출 f(arg) 치환
+            pat_fn = re.compile(rf"\b{re.escape(fname)}\s*\(")
+            m_f = pat_fn.search(s)
+            if m_f:
+                open_idx = m_f.end() - 1
+                depth, close_idx = 0, -1
+                for idx in range(open_idx, len(s)):
+                    if s[idx] == "(":
+                        depth += 1
+                    elif s[idx] == ")":
+                        depth -= 1
+                        if depth == 0:
+                            close_idx = idx
+                            break
+                if close_idx != -1:
+                    arg_str = s[open_idx + 1:close_idx].strip()
+                    sub_body = re.sub(rf"\b{re.escape(param)}\b", f"({arg_str})", body)
+                    s = s[:m_f.start()] + f"({sub_body})" + s[close_idx + 1:]
+                    changed = True
+                    break
+        if not changed:
+            break
+    return s
+def _strip_outer_parens(expr: str) -> str:
+    s = expr.strip()
+    while len(s) >= 2 and s[0] == "(" and s[-1] == ")":
+        depth = 0
+        valid = True
+        for i, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i < len(s) - 1:
+                    valid = False
+                    break
+        if valid and depth == 0:
+            s = s[1:-1].strip()
+        else:
+            break
+    return s
+def evaluate_calculator_input(
+    raw_expr: str,
+    ref_meta: dict | None = None,
+    func_defs: dict[str, tuple[str, str]] | None = None,
+):
+    try:
+        local_syms = {
+            "e": sp.E,
+            "pi": sp.pi,
+            "ln": sp.log,
+            "exp": sp.exp,
+            "oo": sp.oo,
+            "inf": sp.oo,
+            "infty": sp.oo,
         }
+        s = raw_expr.strip().replace("∞", "oo").replace(r"\infty", "oo")
+        s = _normalize_constants(s)
+        s = _strip_outer_parens(s)
+        s = _expand_user_funcs(s, func_defs or {}, local_syms)
+        s = _strip_outer_parens(s).replace("^", "**")
+        # 1. 정적분 / 이상적분: int(a, b, integrand, dx)
+        m_int = re.fullmatch(
+            r"int\(\s*([^,]+)\s*,\s*([^,]+)\s*,\s*(.+?)\s*,\s*d?([a-zA-Z])\s*\)", s
+        )
+        if m_int:
+            a_sym = _parse_calc_expr(m_int.group(1), local_syms)
+            b_sym = _parse_calc_expr(m_int.group(2), local_syms)
+            integrand_raw = m_int.group(3).strip()
+            var_name = m_int.group(4)
 
-    # 2. 급수 합/곱: sum(expr, var, a, b) / prod(expr, var, a, b)
-    m_ser = re.fullmatch(r"(sum|prod)\(\s*(.+?)\s*,\s*([a-zA-Z])\s*,\s*([^,]+)\s*,\s*([^)]+)\s*\)", s)
-    if m_ser:
-        op, body_raw, vname, a_raw, b_raw = m_ser.groups()
-        vsym = sp.Symbol(vname)
-        a_i = int(sp.N(_parse_calc_expr(a_raw, local_syms)))
-        b_i = int(sp.N(_parse_calc_expr(b_raw, local_syms)))
-        body_sym = _parse_calc_expr(body_raw, {**local_syms, vname: vsym})
-        res_sym = sp.summation(body_sym, (vsym, a_i, b_i)) if op == "sum" else sp.product(body_sym, (vsym, a_i, b_i))
-        num_val = float(sp.N(res_sym, 15))
-        return {"kind": "scalar", "numeric": num_val, "symbolic": restore_exact_symbol(num_val)}
+            var_sym = sp.Symbol(var_name, real=True)
+            expr_sym = _parse_calc_expr(integrand_raw, {**local_syms, var_name: var_sym})
 
-    # 3. 미분계수: diff(expr, var, pt) 또는 f'(pt)
-    m_diff = re.fullmatch(r"diff\(\s*(.+?)\s*,\s*([a-zA-Z])\s*,\s*([^)]+)\s*\)", s)
-    if m_diff:
-        body_raw, vname, pt_raw = m_diff.groups()
-        vsym = sp.Symbol(vname)
-        pt_val = float(sp.N(_parse_calc_expr(pt_raw, local_syms)))
-        body_sym = _parse_calc_expr(body_raw, {**local_syms, vname: vsym})
-        d_val = float(sp.N(sp.diff(body_sym, vsym).subs(vsym, pt_val), 15))
-        return {"kind": "scalar", "numeric": d_val, "symbolic": restore_exact_symbol(d_val)}
+            res_sym = sp.integrate(expr_sym, (var_sym, a_sym, b_sym))
+            exact_val = _safe_sym_to_float(res_sym)
 
-    m_prime = re.fullmatch(r"([a-zA-Z])'\(\s*([^)]+)\s*\)", s)
-    if m_prime and ref_meta is not None:
-        pt_val = float(sp.N(_parse_calc_expr(m_prime.group(2), local_syms)))
-        vsym = sp.Symbol(ref_meta["indep_var"])
-        body_sym = _parse_calc_expr(ref_meta["rhs_display"], {**local_syms, ref_meta["indep_var"]: vsym})
-        d_val = float(sp.N(sp.diff(body_sym, vsym).subs(vsym, pt_val), 15))
-        return {"kind": "scalar", "numeric": d_val, "symbolic": restore_exact_symbol(d_val)}
+            if res_sym == sp.oo:
+                sym_str, exact_val = "∞", float("inf")
+            elif res_sym == -sp.oo:
+                sym_str, exact_val = "-∞", float("-inf")
+            elif res_sym in (sp.zoo, sp.nan):
+                sym_str, exact_val = "발산/정의되지 않음", float("nan")
+            elif res_sym.has(sp.Integral):
+                num_fb = _safe_sym_to_float(res_sym.evalf(15))
+                exact_val = num_fb
+                sym_str = f"{num_fb:.10g}" if math.isfinite(num_fb) else "닫힌 해 없음"
+            else:
+                sym_str = str(sp.simplify(res_sym)).replace("**", "^")
+                sym_str = re.sub(r"\bpi\b", "π", sym_str)
+                sym_str = re.sub(r"\bsqrt\b", "√", sym_str)
+                sym_str = re.sub(r"\bE\b", "e", sym_str)
 
-    # 4. 등호 없는 순수 수치식 판별 (예: e - 1, 2pi, sin(pi/3) + 1/2)
-    if "=" not in s:
-        tokens = re.findall(r"\b[a-zA-Z]+\b", s)
-        unknown_vars = [t for t in tokens if t not in RESERVED_TOKENS]
-        if not unknown_vars:
-            num_val = float(sp.N(_parse_calc_expr(s, local_syms), 15))
-            return {"kind": "scalar", "numeric": num_val, "symbolic": restore_exact_symbol(num_val)}
+            return {
+                "kind": "integral",
+                "numeric": exact_val,
+                "symbolic": sym_str,
+                "plot_expr": f"{integrand_raw}",
+                "indep_var": var_name,
+                "int_bounds": (_safe_sym_to_float(a_sym), _safe_sym_to_float(b_sym)),
+            }
+        # 2. 급수 합/곱: sum(var, a, b, body) 및 sum(body, var, a, b) 호환
+        def _parse_bound(raw: str, loc: dict):
+            b_sym = _parse_calc_expr(raw, loc)
+            if b_sym in (sp.oo, -sp.oo):
+                return b_sym
+            return int(sp.N(b_sym))
+
+        def _unwrap_top_call(expr: str, names: tuple[str, ...]) -> tuple[str, str] | None:
+            for nm in names:
+                prefix = f"{nm}("
+                if expr.startswith(prefix) and expr.endswith(")"):
+                    depth = 0
+                    for i in range(len(nm), len(expr)):
+                        if expr[i] == "(":
+                            depth += 1
+                        elif expr[i] == ")":
+                            depth -= 1
+                            if depth == 0:
+                                return (nm, expr[len(prefix):-1]) if i == len(expr) - 1 else None
+            return None
+
+        ser_call = _unwrap_top_call(s, ("sum", "prod"))
+        if ser_call is not None:
+            op, inner = ser_call
+            args = _split_top_level_args(inner)
+            if len(args) == 4:
+                a0, a1, a2, a3 = [a.strip() for a in args]
+                if re.fullmatch(r"[a-zA-Z]", a0) and not re.fullmatch(r"[a-zA-Z]", a1):
+                    # 모듈5B 직렬화 · _parse_calc_expr 순서: (var, a, b, body)
+                    vname, a_raw, b_raw, body_raw = a0, a1, a2, a3
+                elif re.fullmatch(r"[a-zA-Z]", a1):
+                    # 수동 입력 호환 순서: (body, var, a, b)
+                    body_raw, vname, a_raw, b_raw = a0, a1, a2, a3
+                else:
+                    raise ValueError(f"{op} 인자 형식이 올바르지 않습니다: {inner}")
+
+                vsym = sp.Symbol(vname)
+                a_i = _parse_bound(a_raw, local_syms)
+                b_i = _parse_bound(b_raw, local_syms)
+                body_sym = _parse_calc_expr(body_raw, {**local_syms, vname: vsym})
+                res_sym = (
+                    sp.summation(body_sym, (vsym, a_i, b_i))
+                    if op == "sum"
+                    else sp.product(body_sym, (vsym, a_i, b_i))
+                )
+                num_val = _safe_sym_to_float(res_sym)
+                if res_sym == sp.oo:
+                    sym_str, num_val = "∞", float("inf")
+                elif res_sym == -sp.oo:
+                    sym_str, num_val = "-∞", float("-inf")
+                else:
+                    sym_str = str(sp.simplify(res_sym)).replace("**", "^")
+                    sym_str = re.sub(r"\bpi\b", "π", sym_str)
+                    sym_str = re.sub(r"\bsqrt\b", "√", sym_str)
+                    sym_str = re.sub(r"\bE\b", "e", sym_str)
+                return {"kind": "scalar", "numeric": num_val, "symbolic": sym_str}
+
+        # 3. 미분계수: diff(expr, var, pt) 또는 f'(pt)
+        m_diff = re.fullmatch(r"diff\(\s*(.+?)\s*,\s*([a-zA-Z])\s*,\s*([^)]+)\s*\)", s)
+        if m_diff:
+            body_raw, vname, pt_raw = m_diff.groups()
+            vsym = sp.Symbol(vname)
+            pt_val = float(sp.N(_parse_calc_expr(pt_raw, local_syms)))
+            body_sym = _parse_calc_expr(body_raw, {**local_syms, vname: vsym})
+            d_val = float(sp.N(sp.diff(body_sym, vsym).subs(vsym, pt_val), 15))
+            return {"kind": "scalar", "numeric": d_val, "symbolic": restore_exact_symbol(d_val)}
+
+        m_prime = re.fullmatch(r"([a-zA-Z])'\(\s*([^)]+)\s*\)", s)
+        if m_prime and ref_meta is not None:
+            pt_val = float(sp.N(_parse_calc_expr(m_prime.group(2), local_syms)))
+            vsym = sp.Symbol(ref_meta["indep_var"])
+            body_sym = _parse_calc_expr(ref_meta["rhs_display"], {**local_syms, ref_meta["indep_var"]: vsym})
+            d_val = float(sp.N(sp.diff(body_sym, vsym).subs(vsym, pt_val), 15))
+            return {"kind": "scalar", "numeric": d_val, "symbolic": restore_exact_symbol(d_val)}
+        ext_res = _eval_calc_extended(raw_expr, func_defs)
+        if ext_res is not None: return ext_res
+        # 4. 등호 없는 순수 수치식 판별
+        if "=" not in s:
+            tokens = re.findall(r"\b[a-zA-Z]+\b", s)
+            unknown_vars = [t for t in tokens if t not in RESERVED_TOKENS]
+            if not unknown_vars:
+                num_val = float(sp.N(_parse_calc_expr(s, local_syms), 15))
+                return {"kind": "scalar", "numeric": num_val, "symbolic": restore_exact_symbol(num_val)}
+        return None
+    except ValueError:
+        raise
+    except Exception as e:
+        raise ValueError(f"수식 계산 오류: {e}")
+
+def _eval_calc_extended(raw_expr: str, func_defs: dict[str, tuple[str, str]] | None = None):
+    if not HAS_SYMPY:
+        return None
+    local_syms = {"e": sp.E, "pi": sp.pi, "ln": sp.log, "oo": sp.oo, "inf": sp.oo}
+    s = _strip_outer_parens(_normalize_constants(raw_expr.strip()))
+    s = _strip_outer_parens(_expand_user_funcs(s, func_defs or {}, local_syms)).replace("^", "**")
+
+    # A. 극한: lim(var, pt, expr) 또는 lim(var, pt, expr, +/-)
+    if s.startswith("lim(") and s.endswith(")"):
+        args = _split_top_level_args(s[4:-1])
+        if len(args) in (3, 4):
+            vname, pt_raw, body_raw = [a.strip() for a in args[:3]]
+            dir_arg = args[3].strip() if len(args) == 4 else None
+            vsym = sp.Symbol(vname, real=True)
+            pt_sym = _parse_calc_expr(pt_raw, {**local_syms, vname: vsym})
+            body_sym = _parse_calc_expr(body_raw, {**local_syms, vname: vsym})
+
+            if dir_arg in ("+", "-"):
+                val_sym = sp.limit(body_sym, vsym, pt_sym, dir=dir_arg)
+                num_v = _limit_to_float(val_sym)
+                sym_s = "∞" if val_sym == sp.oo else ("-∞" if val_sym == -sp.oo else sp.pretty(val_sym))
+                return {"kind": "scalar", "numeric": num_v, "symbolic": f"{vname}->{pt_raw}{dir_arg}: {sym_s}"}
+
+            # ±∞ 극한은 단측 극한만 평가
+            if pt_sym == sp.oo or pt_sym == -sp.oo:
+                d = "-" if pt_sym == sp.oo else "+"
+                val_sym = sp.limit(body_sym, vsym, pt_sym, dir=d)
+                num_v = _limit_to_float(val_sym)
+                sym_s = "∞" if val_sym == sp.oo else ("-∞" if val_sym == -sp.oo else str(val_sym).replace("**", "^").replace("pi", "π").replace("E", "e"))
+                return {"kind": "scalar", "numeric": num_v, "symbolic": sym_s}
+
+            left_sym = sp.limit(body_sym, vsym, pt_sym, dir="-")
+            right_sym = sp.limit(body_sym, vsym, pt_sym, dir="+")
+            try:
+                is_same = (left_sym == right_sym) or (
+                    left_sym.is_finite and right_sym.is_finite and sp.simplify(left_sym - right_sym) == 0
+                )
+            except Exception:
+                is_same = (left_sym == right_sym)
+            if is_same:
+                num_v = _limit_to_float(right_sym)
+                sym_s = "∞" if right_sym == sp.oo else ("-∞" if right_sym == -sp.oo else str(right_sym).replace("**", "^").replace("pi", "π").replace("E", "e"))
+                return {"kind": "scalar", "numeric": num_v, "symbolic": sym_s}
+            return {
+                "kind": "scalar",
+                "numeric": float("nan"),
+                "symbolic": f"극한 없음 (좌극한(-): {left_sym}, 우극한(+): {right_sym})",
+            }
+    
+    # B. 방정식(=) 및 부등식(<, <=, >, >=) 풀이
+    m_ineq = re.split(r"\s*(<=|>=|<|>)\s*", s)
+    if len(m_ineq) == 3:
+        lhs_s, op_s, rhs_s = m_ineq
+        # 미지수 자동 탐색
+        toks = re.findall(r"\b[a-zA-Z]\b", f"{lhs_s} {rhs_s}")
+        unk = [t for t in dict.fromkeys(toks) if t not in ("e",)]
+        if len(unk) == 1:
+            xsym = sp.Symbol(unk[0], real=True)
+            l_e = _parse_calc_expr(lhs_s, {**local_syms, unk[0]: xsym})
+            r_e = _parse_calc_expr(rhs_s, {**local_syms, unk[0]: xsym})
+            rel_map = {"<": sp.Lt, "<=": sp.Le, ">": sp.Gt, ">=": sp.Ge}
+            sol = sp.solve(rel_map[op_s](l_e, r_e), xsym, domain=sp.S.Reals)
+            return {"kind": "scalar", "numeric": float("nan"), "symbolic": f"{unk[0]} ∈ {str(sol).replace('oo', '∞')}"}
+
+    eq_parts = _split_top_level_eq(s)
+    if len(eq_parts) == 2:
+        lhs_s, rhs_s = eq_parts
+        toks = re.findall(r"\b[a-zA-Z]\b", f"{lhs_s} {rhs_s}")
+        unk = [t for t in dict.fromkeys(toks) if t not in ("e",)]
+        if len(unk) == 1:
+            xsym = sp.Symbol(unk[0], real=True)
+            l_e = _parse_calc_expr(lhs_s, {**local_syms, unk[0]: xsym})
+            r_e = _parse_calc_expr(rhs_s, {**local_syms, unk[0]: xsym})
+            sols = sp.solve(sp.Eq(l_e, r_e), xsym)
+            if not sols:
+                return {"kind": "scalar", "numeric": float("nan"), "symbolic": "해 없음"}
+            formatted = ", ".join(
+                f"{unk[0]} = {str(sp.simplify(item)).replace('**', '^').replace('pi', 'π')}"
+                for item in sols
+            )
+            first_num = float(sp.N(sols[0], 15)) if len(sols) == 1 and sols[0].is_real else float("nan")
+            return {"kind": "scalar", "numeric": first_num, "symbolic": formatted}
 
     return None
+
+def parse_integral_defined_function(raw_expr: str):
+    """
+    예: 'int(0, x, sin(t), dt)' 또는 'F(x) = int(1, 2x, t^2 + 1, dt)' 감지
+    위끝·아래끝이 모두 상수면 None 반환(기존 계산기 모드 처리), 변수가 포함되면 함수 메타 반환
+    """
+    s = _normalize_constants(raw_expr.strip())
+    parts = _split_top_level_eq(s)
+    rhs = parts[-1] if parts else ""
+    lhs_list = parts[:-1]
+
+    m = re.fullmatch(r"int\(\s*([^,]+)\s*,\s*([^,]+)\s*,\s*(.+?)\s*,\s*d?([a-zA-Z])\s*\)", rhs)
+    if not m:
+        return None
+
+    low_raw, high_raw, body_raw, dummy_var = [g.strip() for g in m.groups()]
+    all_tokens = re.findall(r"\b[a-zA-Z]+\b", f"{low_raw} {high_raw}")
+    free_vars = [t for t in all_tokens if len(t) == 1 and t not in RESERVED_TOKENS]
+    if not free_vars:
+        return None  # 상수 구간 정적분은 기존 evaluate_calculator_input에서 처리
+
+    indep_var = free_vars[0]
+    dep_var = "y" if indep_var != "y" else "x"
+    func_label = f"F({indep_var})"
+    for lhs in lhs_list:
+        m_fn = re.fullmatch(r"([a-zA-Z])\s*\(\s*([a-zA-Z])\s*\)", lhs)
+        if m_fn:
+            func_label = f"{m_fn.group(1)}({m_fn.group(2)})"
+            indep_var = m_fn.group(2)
+        elif re.fullmatch(r"[a-zA-Z]", lhs):
+            dep_var = lhs
+
+    return {
+        "low_expr": low_raw,
+        "high_expr": high_raw,
+        "integrand_expr": body_raw,
+        "dummy_var": dummy_var,
+        "indep_var": indep_var,
+        "dep_var": dep_var,
+        "func_label": func_label,
+        "rhs_display": f"∫_({low_raw})^({high_raw}) ({body_raw}) d{dummy_var}",
+    }
+def build_integral_func_packet(spec: dict, x_range=(-6.0, 6.0), num_points=1200) -> dict:
+    """정적분 정의 함수 F(x) = ∫_{a(x)}^{b(x)} f(t) dt 전용 고속·고정밀 수치 패킷 생성"""
+    if not HAS_SYMPY:
+        raise RuntimeError("정적분 정의 함수 렌더링에는 SymPy가 필요합니다.")
+
+    x_min, x_max = float(x_range[0]), float(x_range[1])
+    iv_sym = sp.Symbol(spec["indep_var"], real=True)
+    t_sym = sp.Symbol(spec["dummy_var"], real=True)
+    local_syms = {
+        "e": sp.E,
+        "pi": sp.pi,
+        "ln": sp.log,
+        spec["indep_var"]: iv_sym,
+        spec["dummy_var"]: t_sym,
+    }
+
+    low_sym = _parse_calc_expr(spec["low_expr"].replace("^", "**"), local_syms)
+    high_sym = _parse_calc_expr(spec["high_expr"].replace("^", "**"), local_syms)
+    body_sym = _parse_calc_expr(spec["integrand_expr"].replace("^", "**"), local_syms)
+
+    # [추가] 피적분함수에 적분변수(t) 외의 변수(예: x)가 들어온 경우 방어
+    extra_syms = body_sym.free_symbols - {t_sym}
+    if extra_syms:
+        bad_vars = ", ".join(sorted(str(s) for s in extra_syms))
+        raise ValueError(
+            f"피적분함수에는 적분변수 '{spec['dummy_var']}'만 사용할 수 있습니다. "
+            f"(잘못 입력된 변수: {bad_vars})"
+        )
+    
+    low_fn = sp.lambdify(iv_sym, low_sym, "numpy")
+    high_fn = sp.lambdify(iv_sym, high_sym, "numpy")
+    body_fn = sp.lambdify(t_sym, body_sym, "numpy")
+
+    # 라이프니츠 미분 공식: F'(x) = f(b(x))*b'(x) - f(a(x))*a'(x)
+    deriv_sym = sp.simplify(
+        body_sym.subs(t_sym, high_sym) * sp.diff(high_sym, iv_sym)
+        - body_sym.subs(t_sym, low_sym) * sp.diff(low_sym, iv_sym)
+    )
+    d2_sym = sp.simplify(sp.diff(deriv_sym, iv_sym))
+    df_fn = sp.lambdify(iv_sym, deriv_sym, "numpy")
+    d2f_fn = sp.lambdify(iv_sym, d2_sym, "numpy")
+
+    x_arr = np.linspace(x_min, x_max, num_points)
+    with np.errstate(all="ignore"):
+        lo_arr = np.broadcast_to(np.asarray(low_fn(x_arr), dtype=float), x_arr.shape).copy()
+        hi_arr = np.broadcast_to(np.asarray(high_fn(x_arr), dtype=float), x_arr.shape).copy()
+        dy_arr = np.broadcast_to(np.asarray(df_fn(x_arr), dtype=float), x_arr.shape).copy()
+        d2y_arr = np.broadcast_to(np.asarray(d2f_fn(x_arr), dtype=float), x_arr.shape).copy()
+
+    # 곡선 렌더링용 O(N) 고속 누적 적분 그리드 (8,000점)
+    finite_bounds = np.concatenate([lo_arr[np.isfinite(lo_arr)], hi_arr[np.isfinite(hi_arr)]])
+    t_lo = float(np.min(finite_bounds)) if len(finite_bounds) else x_min
+    t_hi = float(np.max(finite_bounds)) if len(finite_bounds) else x_max
+    if abs(t_hi - t_lo) < 1e-6:
+        t_lo, t_hi = x_min - 1.0, x_max + 1.0
+
+    t_grid = np.linspace(t_lo, t_hi, 8000)
+    with np.errstate(all="ignore"):
+        f_grid = np.broadcast_to(np.asarray(body_fn(t_grid), dtype=float), t_grid.shape).copy()
+    f_grid[~np.isfinite(f_grid)] = 0.0
+    dt = t_grid[1] - t_grid[0]
+    cum_int = np.concatenate([[0.0], np.cumsum(0.5 * (f_grid[:-1] + f_grid[1:])) * dt])
+
+    y_arr = np.interp(hi_arr, t_grid, cum_int) - np.interp(lo_arr, t_grid, cum_int)
+    dy_arr[~np.isfinite(dy_arr)] = np.nan
+    d2y_arr[~np.isfinite(d2y_arr)] = np.nan
+
+    # 32점 가우스-르장드르 구적법 기반 고정밀 단일 점 평가 (기호 복원용)
+    gl_x, gl_w = np.polynomial.legendre.leggauss(32)
+
+    def _eval_f_grid(xv: float) -> float:
+        a_v, b_v = float(low_fn(xv)), float(high_fn(xv))
+        if not (math.isfinite(a_v) and math.isfinite(b_v)):
+            return float("nan")
+        if t_lo <= a_v <= t_hi and t_lo <= b_v <= t_hi:
+            return float(np.interp(b_v, t_grid, cum_int) - np.interp(a_v, t_grid, cum_int))
+        ts = np.linspace(a_v, b_v, 400)
+        ys = np.nan_to_num(np.asarray(body_fn(ts), dtype=float), nan=0.0)
+        return float(np.trapezoid(ys, ts) if hasattr(np, "trapezoid") else np.trapz(ys, ts))
+
+    def _eval_f(xv: float) -> float:
+        xv = float(xv)
+        try:
+            a_v, b_v = float(low_fn(xv)), float(high_fn(xv))
+        except Exception:
+            return float("nan")
+        if not (math.isfinite(a_v) and math.isfinite(b_v)):
+            return float("nan")
+        if abs(b_v - a_v) < 1e-14:
+            return 0.0
+        mid, half = 0.5 * (a_v + b_v), 0.5 * (b_v - a_v)
+        pts = mid + half * gl_x
+        with np.errstate(all="ignore"):
+            vals = np.broadcast_to(np.asarray(body_fn(pts), dtype=float), pts.shape)
+        if not np.all(np.isfinite(vals)):
+            return _eval_f_grid(xv)
+        return float(half * np.dot(gl_w, vals))
+
+    def _eval_df(xv: float) -> float:
+        try:
+            v = float(df_fn(float(xv)))
+            return v if math.isfinite(v) else float("nan")
+        except Exception:
+            return float("nan")
+
+    def _eval_d2f(xv: float) -> float:
+        try:
+            v = float(d2f_fn(float(xv)))
+            return v if math.isfinite(v) else float("nan")
+        except Exception:
+            return float("nan")
+
+    # 동적 축 스케일 계산
+    valid_y = y_arr[np.isfinite(y_arr)]
+    y_min = float(min(np.min(valid_y) - 0.5, -0.5)) if len(valid_y) else -5.0
+    y_max = float(max(np.max(valid_y) + 0.5, 0.5)) if len(valid_y) else 5.0
+    scale = AScale(
+        x_min=x_min,
+        x_max=x_max,
+        y_min=y_min,
+        y_max=y_max,
+        x_tick_step=(x_max - x_min) / 8.0,
+        y_tick_step=(y_max - y_min) / 8.0,
+        resolved_pi_x=0,
+        is_1to1_locked=0,
+    )
+
+    # 이분법(36회) 정밀 근 탐색으로 π·무리수·정수 기호 복원 보장
+    def _bisect_root(fn, lo: float, hi: float, f_lo: float) -> float:
+        if abs(f_lo) < 1e-12:
+            return lo
+        for _ in range(36):
+            mid = 0.5 * (lo + hi)
+            f_mid = fn(mid)
+            if not math.isfinite(f_mid):
+                break
+            if f_lo * f_mid <= 0.0:
+                hi = mid
+            else:
+                lo, f_lo = mid, f_mid
+        root = 0.5 * (lo + hi)
+        return 0.0 if abs(root) < 1e-8 else root
+
+    keypoints = []
+
+    # 1) Y절편 (type 1)
+    if x_min <= 0.0 <= x_max:
+        y0 = _eval_f(0.0)
+        if math.isfinite(y0):
+            if abs(y0) < 1e-8:
+                y0 = 0.0
+            keypoints.append({
+                "type": 1,
+                "x": 0.0,
+                "y": y0,
+                "label": f"(0, {restore_exact_symbol(y0)})",
+            })
+
+    # 2) X절편 (type 0) 및 극대(2) · 극소(3)
+    for i in range(num_points - 1):
+        x1, x2 = float(x_arr[i]), float(x_arr[i + 1])
+
+        # X절편: F(x) = 0
+        if math.isfinite(y_arr[i]) and math.isfinite(y_arr[i + 1]) and y_arr[i] * y_arr[i + 1] <= 0.0:
+            f_lo = _eval_f(x1)
+            rx = _bisect_root(_eval_f, x1, x2, f_lo if math.isfinite(f_lo) else float(y_arr[i]))
+            if not any(kp["type"] == 0 and abs(kp["x"] - rx) < 1e-4 for kp in keypoints):
+                keypoints.append({
+                    "type": 0,
+                    "x": rx,
+                    "y": 0.0,
+                    "label": f"({restore_exact_symbol(rx)}, 0)",
+                })
+
+        # 극값: F'(x) = 0
+        if math.isfinite(dy_arr[i]) and math.isfinite(dy_arr[i + 1]) and dy_arr[i] * dy_arr[i + 1] <= 0.0:
+            df_lo = _eval_df(x1)
+            ex = _bisect_root(_eval_df, x1, x2, df_lo if math.isfinite(df_lo) else float(dy_arr[i]))
+            ey = _eval_f(ex)
+            d2v = _eval_d2f(ex)
+            if math.isfinite(ey) and math.isfinite(d2v) and abs(d2v) > 1e-4:
+                if abs(ey) < 1e-8:
+                    ey = 0.0
+                if not any(kp["type"] in (2, 3) and abs(kp["x"] - ex) < 1e-4 for kp in keypoints):
+                    kp_t = 2 if d2v < 0.0 else 3
+                    keypoints.append({
+                        "type": kp_t,
+                        "x": ex,
+                        "y": ey,
+                        "label": f"({restore_exact_symbol(ex)}, {restore_exact_symbol(ey)})",
+                    })
+
+    spec["deriv_display"] = format_clean_expr(str(deriv_sym).replace("**", "^").replace("pi", "π"))
+
+    def _integrate_F(a: float, b: float) -> float:
+        a_f, b_f = float(a), float(b)
+        if abs(b_f - a_f) < 1e-12:
+            return 0.0
+        mid, half = 0.5 * (a_f + b_f), 0.5 * (b_f - a_f)
+        pts = mid + half * gl_x
+        ys = np.array([_eval_f(float(v)) for v in pts], dtype=float)
+        if not np.all(np.isfinite(ys)):
+            xs_fb = np.linspace(a_f, b_f, 200)
+            ys_fb = np.nan_to_num(np.array([_eval_f(float(v)) for v in xs_fb]), nan=0.0)
+            return float(np.trapezoid(ys_fb, xs_fb) if hasattr(np, "trapezoid") else np.trapz(ys_fb, xs_fb))
+        return float(half * np.dot(gl_w, ys))
+
+    packet_out = {
+        "engine": "SymPy 라이프니츠 정적분 커널",
+        "f_expr": spec["rhs_display"],
+        "f_latex": sp.latex(sp.Integral(body_sym, (t_sym, low_sym, high_sym))),
+        "g_expr": None,
+        "x": x_arr,
+        "y": y_arr,
+        "dy": dy_arr,
+        "d2y": d2y_arr,
+        "yg": None,
+        "dyg": None,
+        "scale": scale,
+        "period_val": 0.0,
+        "period_label": "None",
+        "keypoints": keypoints,
+        "keypoints_f": keypoints,
+        "keypoints_g": [],
+        "asymptotes": [],
+        "asymptotes_f": [],
+        "asymptotes_g": [],
+        "endpoints_f": [],
+        "endpoints_g": [],
+        "intersections": [],
+        "eval_fn": _eval_f,
+        "eval_g_fn": lambda _: float("nan"),
+        "eval_df_fn": _eval_df,
+        "integrate_fn": _integrate_F,
+        "integrate_g_fn": lambda a, b: float("nan"),
+        "sample_interval_fn": lambda lo, hi, n=300: (
+            np.linspace(lo, hi, n),
+            np.array([_eval_f(float(v)) for v in np.linspace(lo, hi, n)]),
+        ),
+        "cleanup_fn": lambda: None,
+        "meta1": spec,
+        "meta2": None,
+    }
+    packet_out["curves"] = {"f": packet_out, "g": None}
+    return packet_out
 
 def format_pi_tick(val: float) -> str:
     ratio = val / math.pi
@@ -301,60 +850,74 @@ def format_pi_tick(val: float) -> str:
             return f"-π/{den}"
         return f"{num}π/{den}"
     return f"{ratio:.2g}π"
+# endregion
 
-def extract_rational_asymptote_candidates(expr_str: str):
-    vert_candidates = []
-    nonvert_rhs = []
-    nonvert_types = []
-
-    if not HAS_SYMPY:
-        return vert_candidates, nonvert_rhs, nonvert_types
-
-    try:
-        x = sp.Symbol("x", real=True)
-        sym_expr = sp.sympify(expr_str.replace("^", "**"))
-        num, den = sp.fraction(sp.together(sym_expr))
-
-        if den != 1:
-            for r in sp.solve(sp.Eq(den, 0), x):
-                if r.is_real:
-                    r_val = float(r.evalf())
-                    is_hole = sp.simplify(num.subs(x, r)) == 0
-                    vert_candidates.append({
-                        "x_val": r_val,
-                        "symbolic": restore_symbolic_irrational(r_val),
-                        "is_hole_candidate": is_hole,
-                    })
-
-        if sym_expr.is_rational_function(x) and den != 1:
-            q, _ = sp.div(sp.Poly(sp.expand(num), x), sp.Poly(sp.expand(den), x))
-            q_expr = sp.simplify(q.as_expr())
-            deg = sp.degree(q_expr, x)
-            c_rhs = str(q_expr).replace("**", "^")
-            if deg == 0:
-                nonvert_rhs.append(c_rhs)
-                nonvert_types.append(1)
-            elif deg == 1:
-                nonvert_rhs.append(c_rhs)
-                nonvert_types.append(2)
-            elif deg >= 2:
-                nonvert_rhs.append(c_rhs)
-                nonvert_types.append(3)
-    except Exception:
-        pass
-
-    return vert_candidates, nonvert_rhs, nonvert_types
-
-# 3. CalcTech 통합 백엔드 엔진 (C DLL 우선 + SymPy 폴백 + AST 메모리 유지)
-
+# region 3. CalcTech 통합 백엔드 엔진 (CalcTechEngine 클래스 존재)
 # x = f(t)형식으로 입력해도 독립,종속변수 함수명을 자동으로 분리, 축에 들어갈 문자의 종류는 함수 1이 결정
 RESERVED_TOKENS = {
-    "e", "pi", "sin", "cos", "tan", "asin", "acos", "atan",
-    "sinh", "cosh", "tanh", "ln", "log", "sqrt", "abs", "exp"
+    "e", "pi", "Piecewise", "Restrict",
+    "sin", "cos", "tan", "sec", "csc", "cot",
+    "asin", "acos", "atan", "asec", "acsc", "acot",
+    "sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
+    "ln", "log", "logbase", "sqrt", "abs", "exp", "gamma",
 }
 
+def _normalize_constants(expr: str) -> str:
+    """붙어 있는 상수 pi, e와 예약 함수 앞의 암시적 곱셈(*) 정리"""
+    s = expr.replace("π", "pi")
+    s = re.sub(r"\barc(sin|cos|tan|sec|csc|cot|sinh|cosh|tanh)\b", r"a\1", s)
+
+    # 0. logbase(밑, 진수) -> ln(진수)/ln(밑) 변환
+    s = re.sub(
+        r"\blogbase\(\s*([^,()]+)\s*,\s*([^()]+)\s*\)",
+        r"(ln(\2)/ln(\1))",
+        s,
+    )
+
+    # 1. 숫자 + pi / e (예: 2pi -> 2*pi, 3e -> 3*e)
+    s = re.sub(r"(\d)\s*(pi|e)\b", r"\1*\2", s)
+
+    # 2. pi + 변수/숫자 또는 변수 + pi
+    s = re.sub(r"\bpi(?=[a-zA-Z0-9])", "pi*", s)
+    s = re.sub(r"(?<=[a-zA-Z0-9])pi\b", "*pi", s)
+
+    # 3. 단독 상수 e + 단일 변수 (exp, asec 등 예약어 내부는 건드리지 않음)
+    s = re.sub(r"\b(?!exp\b)e(?=[a-df-zA-Z])", "e*", s)
+    s = re.sub(r"(?<=[0-9])e\b", "*e", s)
+
+    # 4. 변수/숫자 뒤에 예약 함수가 붙은 경우만 곱셈 삽입 (단어 전체가 예약 함수면 보호)
+    funcs = (
+        "asinh|acosh|atanh|asin|acos|atan|asec|acsc|acot|"
+        "sinh|cosh|tanh|sin|cos|tan|sec|csc|cot|"
+        "sqrt|exp|abs|ln|log|gamma|"
+        "Piecewise|Restrict"
+    )
+    def _insert_mul(m):
+        prefix, fn = m.group(1), m.group(2)
+        if (prefix + fn) in RESERVED_TOKENS: return m.group(0)
+        return f"{prefix}*{fn}"
+
+    s = re.sub(rf"\b([a-zA-Z0-9]+?)({funcs})(?=\s*\()", _insert_mul, s)
+    s = re.sub(r"(\))\s*(?=[a-zA-Z(])", r"\1*", s)
+    return s
+def _split_top_level_args(s: str) -> list[str]:
+    args, buf, depth = [], [], 0
+    for ch in s:
+        if ch == "," and depth == 0:
+            args.append("".join(buf).strip())
+            buf = []
+            continue
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        buf.append(ch)
+    if buf:
+        args.append("".join(buf).strip())
+    return args
 def parse_equation_meta(raw_expr: str, default_func="f", locked_indep=None, locked_dep=None):
-    parts = [p.strip() for p in raw_expr.split("=") if p.strip()]
+    raw_expr = _normalize_constants(raw_expr)
+    parts = _split_top_level_eq(raw_expr)
     rhs = parts[-1] if parts else ""
     lhs_list = parts[:-1]
 
@@ -398,29 +961,374 @@ def parse_equation_meta(raw_expr: str, default_func="f", locked_indep=None, lock
     if not func_label:
         func_label = f"{default_func}({indep_var})"
 
-    # C 엔진(모듈 1A~4) 연산용으로 독립변수를 'x'로 치환
-    c_rhs = re.sub(rf"\b{re.escape(indep_var)}\b", "x", rhs) if indep_var != "x" else rhs
-
     return {
-        "c_expr": c_rhs,
         "rhs_display": rhs,
         "indep_var": indep_var,
         "dep_var": dep_var,
         "func_label": func_label,
     }
 
+def _split_top_level_args(arg_str: str) -> list[str]:
+    args, buf, depth = [], [], 0
+    for ch in arg_str:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        if ch == "," and depth == 0:
+            args.append("".join(buf).strip())
+            buf.clear()
+        else:
+            buf.append(ch)
+    if buf:
+        args.append("".join(buf).strip())
+    return [a for a in args if a]
+def extract_piecewise_branches(raw_rhs: str) -> list[tuple[str, str | None]]:
+    s = raw_rhs.strip()
+
+    # 수식 내 최상위 Restrict(...) 또는 Piecewise(...) 탐색
+    m = re.search(r"\b(Restrict|Piecewise)\s*\(", s)
+    if not m:
+        return [(s, None)]
+
+    kind = m.group(1)
+    open_idx = m.end() - 1
+    depth = 0
+    close_idx = -1
+    for i in range(open_idx, len(s)):
+        if s[i] == "(":
+            depth += 1
+        elif s[i] == ")":
+            depth -= 1
+            if depth == 0:
+                close_idx = i
+                break
+
+    if close_idx == -1:
+        return [(s, None)]
+
+    prefix = s[:m.start()]
+    suffix = s[close_idx + 1:]
+    parts = _split_top_level_args(s[open_idx + 1:close_idx])
+
+    raw_branches: list[tuple[str, str | None]] = []
+    if kind == "Restrict" and len(parts) == 2:
+        raw_branches = [(parts[0], parts[1])]
+    elif kind == "Piecewise" and len(parts) >= 2 and len(parts) % 2 == 0:
+        raw_branches = [(parts[i], parts[i + 1]) for i in range(0, len(parts), 2)]
+    else:
+        return [(s, None)]
+
+    # 앞뒤 수식(prefix, suffix)을 각 분기 식에 결합 (중첩 Piecewise도 재귀 처리)
+    expanded: list[tuple[str, str | None]] = []
+    for b_expr, b_cond in raw_branches:
+        combined = f"{prefix}({b_expr}){suffix}" if (prefix or suffix) else b_expr
+        for sub_expr, sub_cond in extract_piecewise_branches(combined):
+            if b_cond and sub_cond:
+                merged_cond = f"({b_cond}) & ({sub_cond})"
+            else:
+                merged_cond = b_cond or sub_cond
+            expanded.append((sub_expr, merged_cond))
+    return expanded
+def build_domain_predicate(cond_str: str | None, indep_var: str = "x"):
+    if not cond_str or not cond_str.strip():
+        return lambda xv: np.ones_like(xv, dtype=bool) if isinstance(xv, np.ndarray) else True
+
+    norm = _normalize_constants(cond_str).replace("^", "**")
+    norm = re.sub(rf"\b{re.escape(indep_var)}\b", "x", norm) if indep_var != "x" else norm
+    norm = re.sub(r"(?<![<>!=])=(?!=)", "==", norm)
+
+    tokens = re.split(r"(<=|>=|==|!=|<|>)", norm)
+    if len(tokens) >= 5 and len(tokens) % 2 == 1:
+        clauses = [f"({tokens[i].strip()} {tokens[i+1]} {tokens[i+2].strip()})" for i in range(0, len(tokens) - 2, 2)]
+        py_expr = " & ".join(clauses)
+    else:
+        py_expr = f"({norm})"
+
+    safe_env = {"__builtins__": {}, "pi": math.pi, "e": math.e, "sqrt": np.sqrt, "abs": np.abs}
+
+    def _pred(xv):
+        try:
+            with np.errstate(all="ignore"):
+                res = eval(py_expr, safe_env, {"x": xv})
+            if isinstance(xv, np.ndarray):
+                arr = np.asarray(res, dtype=bool)
+                return arr if arr.shape == xv.shape else np.full(xv.shape, bool(arr), dtype=bool)
+            return bool(res)
+        except Exception:
+            return np.zeros_like(xv, dtype=bool) if isinstance(xv, np.ndarray) else False
+
+    return _pred
+def extract_domain_endpoints(cond_str: str | None, indep_var: str = "x") -> list[tuple[float, bool]]:
+    if not cond_str:
+        return []
+    norm = _normalize_constants(cond_str).replace("^", "**")
+    norm = re.sub(rf"\b{re.escape(indep_var)}\b", "x", norm) if indep_var != "x" else norm
+    safe_env = {"__builtins__": {}, "pi": math.pi, "e": math.e, "sqrt": np.sqrt}
+    endpoints = []
+    for m in re.finditer(r"([+-]?\s*[a-zA-Z0-9_.*+/()-]+?)\s*(<=|>=|<|>)\s*([+-]?\s*[a-zA-Z0-9_.*+/()-]+)", norm):
+        lhs, op, rhs = m.group(1).strip(), m.group(2), m.group(3).strip()
+        bound_expr = rhs if lhs == "x" else (lhs if rhs == "x" else None)
+        if bound_expr is not None:
+            try:
+                bval = float(eval(bound_expr, safe_env, {}))
+                if math.isfinite(bval):
+                    endpoints.append((bval, "=" in op))
+            except Exception:
+                pass
+    return endpoints
+
+def run_vertical_line_test(
+    branch_pkts: list[tuple[dict, callable]],
+    x_arr: np.ndarray,
+    endpoints: list[dict] | None = None,
+    eps: float = 1e-5,
+) -> tuple[bool, float | None, list[float]]:
+    """
+    [수직선 판정법] 임의의 x = c 선이 그래프와 두 점 이상(서로 다른 y값)에서 만나는지 검사
+    반환: (함수 성립 여부, 충돌 x좌표, 해당 x에서의 y값 목록)
+    """
+    extra_xs = np.array([ep["x"] for ep in endpoints], dtype=float) if endpoints else np.array([], dtype=float)
+    scan_xs = np.unique(np.concatenate([x_arr, extra_xs]))
+
+    for xv in scan_xs:
+        fx = float(xv)
+        hit_ys: list[float] = []
+        for spkt, pred in branch_pkts:
+            if pred(fx):
+                yv = float(spkt["eval_fn"](fx))
+                if math.isfinite(yv) and all(abs(yv - prev) > eps for prev in hit_ys):
+                    hit_ys.append(yv)
+        if len(hit_ys) >= 2:
+            return False, fx, sorted(hit_ys)
+
+    return True, None, []
+def run_horizontal_line_test(
+    x_arr: np.ndarray,
+    y_arr: np.ndarray,
+    discontinuity_xs: list[float] | None = None,
+    num_levels: int = 150,
+    jump_limit: float = 50.0,
+) -> tuple[bool, float | None, list[float]]:
+    """
+    [수평선 판정법]
+    discontinuity_xs: 수직 점근선 x좌표 + 분기 경계(endpoints_f) x좌표 목록
+    """
+    valid_y = y_arr[np.isfinite(y_arr)]
+    if len(valid_y) < 2:
+        return True, None, []
+
+    disc_xs = sorted(discontinuity_xs) if discontinuity_xs else []
+    y_lo, y_hi = float(np.percentile(valid_y, 1)), float(np.percentile(valid_y, 99))
+    if abs(y_hi - y_lo) < 1e-9:
+        return False, y_lo, [float(x_arr[0]), float(x_arr[-1])]
+
+    levels = np.linspace(y_lo + (y_hi - y_lo) * 0.02, y_hi - (y_hi - y_lo) * 0.02, num_levels)
+    dx_tol = abs(float(x_arr[-1]) - float(x_arr[0])) / max(len(x_arr), 1) * 2.0
+
+    for c in levels:
+        fc = float(c)
+        hit_xs: list[float] = []
+        for i in range(len(x_arr) - 1):
+            x1, x2 = float(x_arr[i]), float(x_arr[i + 1])
+            y1, y2 = float(y_arr[i]), float(y_arr[i + 1])
+
+            # 1) 정의역 공백(NaN) 제외
+            if not (math.isfinite(y1) and math.isfinite(y2)):
+                continue
+
+            # 2) 유리함수 무한 발산(점근선 폭주) 제외
+            if abs(y2 - y1) > jump_limit:
+                continue
+
+            # 3) 수직 점근선 또는 좌·우극한이 다른 분기 경계를 가로지르는 격자 칸 제외
+            if any(x1 <= dx <= x2 for dx in disc_xs) and abs(y2 - y1) > 1e-3:
+                continue
+
+            d1, d2 = y1 - fc, y2 - fc
+            if abs(d1) < 1e-8 and abs(d2) < 1e-8:
+                return False, fc, [x1, x2]
+
+            if d1 * d2 <= 0.0:
+                rx = x1 if abs(d2 - d1) < 1e-12 else x1 - d1 * (x2 - x1) / (d2 - d1)
+                if all(abs(rx - prev) > dx_tol for prev in hit_xs):
+                    hit_xs.append(rx)
+
+        if len(hit_xs) >= 2:
+            return False, fc, sorted(hit_xs)
+
+    return True, None, []
+    
 def format_clean_expr(expr: str) -> str:
+    if not expr: return ""
     # (x)^(2) -> x^2, (x) -> x 등 단일 토큰 불필요 괄호 정리
     s = re.sub(r"\(([a-zA-Z0-9.]+)\)\^\(([a-zA-Z0-9.-]+)\)", r"\1^\2", expr)
     s = re.sub(r"\(([a-zA-Z0-9.]+)\)\^([a-zA-Z0-9.-]+)", r"\1^\2", s)
     s = re.sub(r"([a-zA-Z0-9.]+)\^\(([a-zA-Z0-9.-]+)\)", r"\1^\2", s)
     s = re.sub(r"(?<![a-zA-Z])\(([a-zA-Z0-9.]+)\)", r"\1", s)
     return s
-
 def format_deriv_label(func_label: str) -> str:
     # f(x) -> f'(x), f(t) -> f'(t)
     m = re.fullmatch(r"([a-zA-Z])\(([^)]+)\)", func_label)
     return f"{m.group(1)}'({m.group(2)})" if m else f"{func_label}'"
+def compute_symbolic_derivative_str(rhs_expr: str, indep_var: str = "x") -> str:
+    """SymPy를 이용해 도함수 식 문자열을 1회 계산 (렌더링 루프 부하 방지)"""
+    if not HAS_SYMPY or not rhs_expr:
+        return ""
+    try:
+        v_sym = sp.Symbol(indep_var)
+        local_syms = {"e": sp.E, "pi": sp.pi, "ln": sp.log, "frac": lambda a, b: a / b, indep_var: v_sym}
+        norm = _normalize_constants(rhs_expr).replace("^", "**")
+        expr_sym = _parse_calc_expr(norm, local_syms)
+        diff_sym = sp.simplify(sp.diff(expr_sym, v_sym))
+        d_str = str(diff_sym).replace("**", "^").replace("pi", "π")
+        return format_clean_expr(d_str)
+    except Exception: return ""
+def _extract_modulated_trig_envelope(rhs_expr: str, indep_var: str, x_arr: np.ndarray) -> dict | None:
+    """sin/cos에 비상수 항이 더해지거나 곱해진 A(x)*sin(kx+p)+B(x) 꼴의 포락선 방정식 추출"""
+    if not HAS_SYMPY or not rhs_expr:
+        return None
+    if not re.search(r"\b(sin|cos)\b", rhs_expr):
+        return None
+    try:
+        v_sym = sp.Symbol(indep_var, real=True)
+        local_syms = {"e": sp.E, "pi": sp.pi, "ln": sp.log, indep_var: v_sym}
+        expr = sp.expand(_parse_calc_expr(_normalize_constants(rhs_expr).replace("^", "**"), local_syms))
+
+        A = sp.Wild("A", exclude=[sp.sin, sp.cos])
+        B = sp.Wild("B", exclude=[sp.sin, sp.cos])
+        k = sp.Wild("k", exclude=[v_sym])
+        phi = sp.Wild("phi", exclude=[v_sym])
+
+        matched = None
+        for trig_fn in (sp.sin, sp.cos):
+            m = expr.match(A * trig_fn(k * v_sym + phi) + B)
+            if m and m[k] != 0 and m[A] != 0:
+                matched = m
+                break
+        if matched is None:
+            return None
+
+        amp_sym = sp.simplify(matched[A])
+        mid_sym = sp.simplify(matched[B])
+
+        # 진폭 A(x)가 부호가 바뀌는 식(예: x*sin(x))이면 |A(x)|로 상·하한선 구성
+        if amp_sym.is_number:
+            abs_amp = abs(amp_sym)
+        else:
+            abs_amp = sp.Abs(amp_sym)
+
+        max_sym = sp.simplify(mid_sym + abs_amp)
+        min_sym = sp.simplify(mid_sym - abs_amp)
+
+        # Abs(...) 내부 괄호만 깔끔히 |...| 로 변환
+        def _clean_abs(s_obj) -> str:
+            txt = _format_envelope_expr(s_obj).replace("**", "^").replace("pi", "π")
+            return format_clean_expr(txt)
+
+        max_fn = sp.lambdify(v_sym, max_sym, "numpy")
+        mid_fn = sp.lambdify(v_sym, mid_sym, "numpy")
+        min_fn = sp.lambdify(v_sym, min_sym, "numpy")
+
+        with np.errstate(all="ignore"):
+            y_max_arr = np.broadcast_to(np.asarray(max_fn(x_arr), dtype=float), x_arr.shape).copy()
+            y_mid_arr = np.broadcast_to(np.asarray(mid_fn(x_arr), dtype=float), x_arr.shape).copy()
+            y_min_arr = np.broadcast_to(np.asarray(min_fn(x_arr), dtype=float), x_arr.shape).copy()
+
+        return {
+            "is_periodic": False,
+            "T": float("nan"),
+            "T_label": "",
+            "y_max_arr": y_max_arr,
+            "y_mid_arr": y_mid_arr,
+            "y_min_arr": y_min_arr,
+            "max_label": _clean_abs(max_sym),
+            "mid_label": _clean_abs(mid_sym),
+            "min_label": _clean_abs(min_sym),
+        }
+    except Exception:
+        return None
+def _augment_transcendental_asymptotes_and_kps(pkt: dict, meta: dict | None, target: str = "f"):
+    """atan, tanh 계열 수평·사선 점근선 SymPy 극한 복원 및 평탄 점근 구간 거짓 X절편 제거"""
+    if not HAS_SYMPY or not meta:
+        return
+    rhs = meta.get("rhs_display", "")
+    if not re.search(r"\b(atan|tanh|acot|asinh)\b", rhs):
+        return
+
+    is_g = (target == "g")
+    asymp_key = "asymptotes_g" if is_g else "asymptotes_f"
+    kp_key = "keypoints_g" if is_g else "keypoints_f"
+    eval_df_fn = pkt.get("eval_dg_fn") if is_g else pkt.get("eval_df_fn")
+    curve_pkt = (pkt.get("curves") or {}).get(target)
+
+    iv = meta.get("indep_var", "x")
+    dv = meta.get("dep_var", "y")
+    x_arr = pkt["x"]
+    try:
+        v_sym = sp.Symbol(iv, real=True)
+        local_syms = {"e": sp.E, "pi": sp.pi, "ln": sp.log, iv: v_sym}
+        expr = _parse_calc_expr(_normalize_constants(rhs).replace("^", "**"), local_syms)
+
+        existing = pkt.setdefault(asymp_key, [])
+        for sign_dir, inf_pt in ((1, sp.oo), (-1, -sp.oo)):
+            m_sym = sp.limit(expr / v_sym, v_sym, inf_pt)
+            if m_sym is None or not m_sym.is_finite:
+                continue
+            b_sym = sp.limit(expr - m_sym * v_sym, v_sym, inf_pt)
+            if b_sym is None or not b_sym.is_finite:
+                continue
+
+            m_val = float(sp.N(m_sym, 15))
+            b_val = float(sp.N(b_sym, 15))
+            if abs(m_val) < 1e-12:
+                # 수평 점근선 (type 1)
+                b_str = restore_exact_symbol(b_val)
+                eq_str = f"{dv} = {b_str}"
+                if not any(a["type"] == 1 and abs(a["value"] - b_val) < 1e-4 for a in existing):
+                    existing.append({
+                        "type": 1,
+                        "value": b_val,
+                        "confirmed": True,
+                        "equation": eq_str,
+                        "curve_y": None,
+                    })
+            else:
+                # 사선 점근선 (type 2)
+                line_sym = sp.simplify(m_sym * v_sym + b_sym)
+                eq_rhs = format_clean_expr(str(line_sym).replace("**", "^").replace("pi", "π"))
+                eq_str = f"{dv} = {eq_rhs}"
+                if not any(a["equation"] == eq_str for a in existing):
+                    existing.append({
+                        "type": 2,
+                        "value": b_val,
+                        "confirmed": True,
+                        "equation": eq_str,
+                        "curve_y": m_val * x_arr + b_val,
+                    })
+
+        if not is_g:
+            pkt["asymptotes"] = existing
+        if curve_pkt is not None:
+            curve_pkt["asymptotes"] = existing
+
+        # y = 0 수평 점근선에 평탄하게 붙으면서 생성된 거짓 X절편(기울기·곡률 모두 0) 제거
+        raw_kps = pkt.get(kp_key, pkt.get("keypoints", []) if not is_g else [])
+        cleaned_kps = []
+        for kp in raw_kps:
+            if kp["type"] == 0 and eval_df_fn is not None:
+                kx = kp["x"]
+                df_val = abs(float(eval_df_fn(kx)))
+                if math.isfinite(df_val) and df_val < 1e-7:
+                    continue
+            cleaned_kps.append(kp)
+        pkt[kp_key] = cleaned_kps
+        if not is_g:
+            pkt["keypoints"] = cleaned_kps
+        if curve_pkt is not None:
+            curve_pkt["keypoints"] = cleaned_kps
+    except Exception:
+        pass
 
 class CalcTechEngine:
 
@@ -538,6 +1446,228 @@ class CalcTechEngine:
         ]
         self.lib.calctech_analyze_asymptotes.restype = c_int
 
+    def _build_single_curve_packet(
+        self,
+        raw_rhs: str,
+        indep_var: str,
+        x_range: tuple[float, float],
+        num_points: int,
+    ) -> dict:
+        """함수 1개(단일식 또는 Piecewise/Restrict 분기식)를 독립된 완전 패킷으로 생성"""
+        if self.lib is None:
+            raise RuntimeError("CalcTechCProject.dll이 로드되지 않았습니다.")
+
+        x_min, x_max = float(x_range[0]), float(x_range[1])
+        c_dbl_p = POINTER(c_double)
+        branches = extract_piecewise_branches(raw_rhs)
+
+        def _compile_and_sample_branch(b_expr: str):
+            c_expr = re.sub(rf"\b{re.escape(indep_var)}\b", "x", b_expr) if indep_var != "x" else b_expr
+            c_expr = re.sub(r"\be\b", f"({math.e:.16g})", c_expr)
+            root = self.lib.calctech_parse_formula(c_expr.encode("utf-8"))
+            if not root:
+                raise ValueError(f"[모듈 I 오류] 수식을 파싱할 수 없습니다: {b_expr}")
+
+            latex_buf = ctypes.create_string_buffer(512)
+            self.lib.ast_to_latex(root, latex_buf, 512)
+            b_latex = latex_buf.value.decode("utf-8", errors="replace")
+            print(f"[PARSE] b_expr={b_expr!r} -> c_expr={c_expr!r} -> latex={b_latex!r}")
+
+            xs = np.zeros(num_points, dtype=np.float64)
+            ys = np.zeros(num_points, dtype=np.float64)
+            dys = np.zeros(num_points, dtype=np.float64)
+            d2ys = np.zeros(num_points, dtype=np.float64)
+            ints = np.zeros(num_points, dtype=np.float64)
+
+            self.lib.sample_calculus_arrays(
+                root, x_min, x_max, num_points,
+                xs.ctypes.data_as(c_dbl_p),
+                ys.ctypes.data_as(c_dbl_p),
+                dys.ctypes.data_as(c_dbl_p),
+                d2ys.ctypes.data_as(c_dbl_p),
+                ints.ctypes.data_as(c_dbl_p),
+            )
+
+            MAX_KP = 128
+            kp_buf = (GraphKeyPoint * MAX_KP)()
+            kp_cnt = self.lib.extract_graph_keypoints(root, None, x_min, x_max, kp_buf, MAX_KP)
+            kps = [
+                {
+                    "type": int(kp_buf[i].type),
+                    "x": float(kp_buf[i].x),
+                    "y": float(kp_buf[i].y),
+                    "label": kp_buf[i].label.decode("utf-8", errors="replace"),
+                }
+                for i in range(kp_cnt)
+                if int(kp_buf[i].type) != 5
+            ]
+
+            p_buf = ctypes.create_string_buffer(64)
+            pval = float(self.lib.detect_function_period(root, x_max - x_min, p_buf, 64))
+            if math.isfinite(pval) and pval > 1e-6:
+                per_val, per_lbl = pval, restore_symbolic_irrational(pval)
+            else:
+                per_val, per_lbl = float("nan"), "None"
+
+            MAX_AS = 32
+            as_buf = (GAsymp * MAX_AS)()
+            as_cnt = self.lib.calctech_analyze_asymptotes(
+                root, x_min, x_max, num_points,
+                None, 0, None, None, 0,
+                as_buf, MAX_AS,
+            )
+            asymps = []
+            for i in range(as_cnt):
+                if not as_buf[i].is_confirmed:
+                    continue
+                eq_str = as_buf[i].equation.decode("utf-8", errors="replace")
+                a_type = int(as_buf[i].type)
+                curve_y = None
+                if a_type in (2, 3) and "=" in eq_str:
+                    rhs_a = eq_str.split("=", 1)[1].strip()
+                    a_ast = self.lib.calctech_parse_formula(rhs_a.encode("utf-8"))
+                    if a_ast:
+                        curve_y = np.zeros(num_points, dtype=np.float64)
+                        self.lib.sample_calculus_arrays(
+                            a_ast, x_min, x_max, num_points,
+                            None, curve_y.ctypes.data_as(c_dbl_p), None, None, None,
+                        )
+                        self.lib.free_ast(a_ast)
+                asymps.append({
+                    "type": a_type,
+                    "value": float(as_buf[i].value),
+                    "confirmed": True,
+                    "equation": eq_str,
+                    "curve_y": curve_y,
+                })
+
+            def _ev(xv):
+                return self.lib.eval_ast(root, float(xv))
+
+            def _ev_df(xv):
+                xv, h = float(xv), 1e-6
+                yp = self.lib.eval_ast(root, xv + h)
+                ym = self.lib.eval_ast(root, xv - h)
+                return (yp - ym) / (2.0 * h) if (math.isfinite(yp) and math.isfinite(ym)) else float("nan")
+
+            def _int(a, b):
+                return self.lib.num_integrate(root, float(a), float(b), 1000)
+
+            def _samp(lo, hi, n=300):
+                sxs = np.zeros(n, dtype=np.float64)
+                sys_ = np.zeros(n, dtype=np.float64)
+                self.lib.sample_calculus_arrays(
+                    root, float(lo), float(hi), n,
+                    sxs.ctypes.data_as(c_dbl_p), sys_.ctypes.data_as(c_dbl_p),
+                    None, None, None,
+                )
+                return sxs, sys_
+
+            return {
+                "root": root,
+                "c_expr": c_expr,
+                "f_latex": b_latex,
+                "x": xs, "y": ys, "dy": dys, "d2y": d2ys, "int_y": ints,
+                "keypoints": kps,
+                "asymptotes": asymps,
+                "endpoints": [],
+                "period_val": per_val,
+                "period_label": per_lbl,
+                "eval_fn": _ev,
+                "eval_df_fn": _ev_df,
+                "integrate_fn": _int,
+                "sample_interval_fn": _samp,
+                "cleanup_fn": lambda r=root: self.lib.free_ast(r) if r else None,
+            }
+
+        # 단일 수식인 경우 바로 반환
+        if len(branches) == 1 and branches[0][1] is None:
+            return _compile_and_sample_branch(branches[0][0])
+
+        # 조건부/구간 분기 수식인 경우 분기별 병합 및 수직선 판정
+        branch_pkts, cleanups, endpoints = [], [], []
+        try:
+            for b_expr, b_cond in branches:
+                sub = _compile_and_sample_branch(b_expr)
+                cleanups.append(sub["cleanup_fn"])
+                pred = build_domain_predicate(b_cond, indep_var)
+                mask = pred(sub["x"])
+                for arr_key in ("y", "dy", "d2y"):
+                    sub[arr_key] = np.where(mask, sub[arr_key], np.nan)
+                sub["keypoints"] = [kp for kp in sub["keypoints"] if pred(kp["x"])]
+                sub["asymptotes"] = [a for a in sub["asymptotes"] if a["type"] != 0 or pred(a["value"])]
+                for bx, is_closed in extract_domain_endpoints(b_cond, indep_var):
+                    by = float(sub["eval_fn"](bx))
+                    if math.isfinite(by):
+                        endpoints.append({"x": bx, "y": by, "closed": is_closed})
+                branch_pkts.append((sub, pred))
+        except Exception:
+            for fn in cleanups:
+                fn()
+            raise
+
+        x_arr = branch_pkts[0][0]["x"]
+        is_func, bad_x, bad_ys = run_vertical_line_test(branch_pkts, x_arr, endpoints)
+        if not is_func:
+            for fn in cleanups:
+                fn()
+            ys_str = ", ".join(restore_exact_symbol(v) for v in bad_ys)
+            raise ValueError(
+                f"수직선 판정 실패: x = {restore_exact_symbol(bad_x)}에서 "
+                f"두 개 이상의 함숫값({ys_str})이 존재하여 함수가 아닙니다."
+            )
+
+        y_merged = np.full_like(x_arr, np.nan)
+        dy_merged = np.full_like(x_arr, np.nan)
+        d2y_merged = np.full_like(x_arr, np.nan)
+        merged_kps, merged_asymps = [], []
+        for sub, _ in branch_pkts:
+            valid = np.isfinite(sub["y"])
+            y_merged = np.where(valid, sub["y"], y_merged)
+            dy_merged = np.where(valid, sub["dy"], dy_merged)
+            d2y_merged = np.where(valid, sub["d2y"], d2y_merged)
+            merged_kps.extend(sub["keypoints"])
+            merged_asymps.extend(sub["asymptotes"])
+
+        def _dispatch_eval(key):
+            def _fn(xv):
+                for spkt, pred in branch_pkts:
+                    if pred(float(xv)):
+                        return spkt[key](xv)
+                return float("nan")
+            return _fn
+
+        def _pw_integrate(a, b):
+            sign = 1.0 if b >= a else -1.0
+            lo, hi = sorted((float(a), float(b)))
+            xs_i = np.linspace(lo, hi, 400)
+            ys_i = np.nan_to_num(np.array([_dispatch_eval("eval_fn")(float(v)) for v in xs_i]), nan=0.0)
+            area = float(np.trapezoid(ys_i, xs_i) if hasattr(np, "trapezoid") else np.trapz(ys_i, xs_i))
+            return sign * area
+
+        def _pw_sample(lo, hi, n=300):
+            xs_s = np.linspace(lo, hi, n)
+            ys_s = np.array([_dispatch_eval("eval_fn")(float(v)) for v in xs_s], dtype=float)
+            return xs_s, ys_s
+
+        return {
+            "root": None,
+            "c_expr": raw_rhs,
+            "f_latex": branch_pkts[0][0]["f_latex"],
+            "x": x_arr, "y": y_merged, "dy": dy_merged, "d2y": d2y_merged,
+            "int_y": branch_pkts[0][0]["int_y"],
+            "keypoints": merged_kps,
+            "asymptotes": merged_asymps,
+            "endpoints": endpoints,
+            "period_val": float("nan"),
+            "period_label": "None",
+            "eval_fn": _dispatch_eval("eval_fn"),
+            "eval_df_fn": _dispatch_eval("eval_df_fn"),
+            "integrate_fn": _pw_integrate,
+            "sample_interval_fn": _pw_sample,
+            "cleanup_fn": lambda: [fn() for fn in cleanups],
+        }
+
     def run_pipeline(
         self,
         f_expr: str,
@@ -546,233 +1676,131 @@ class CalcTechEngine:
         num_points=1600,
         canvas_width_px=1000,
         pi_mode=False,
-        scale_target=0
+        scale_target=0,
     ):
-        if not f_expr:
-            raise ValueError("주함수 f(x) 수식을 입력해주세요.")
-        if self.lib is not None:
-            return self._run_with_c(f_expr, g_expr, x_range, num_points, canvas_width_px, pi_mode, scale_target)
-        return self._run_with_sympy(f_expr, g_expr, x_range, num_points, pi_mode)
-
-    def _extract_single_func_meta(self, root, expr_str, x_min, x_max, canvas_width_px, num_points, c_dbl_p):
-        # 1. 주기 탐지
-        period_buf = ctypes.create_string_buffer(64)
-        period_val = self.lib.detect_function_period(root, abs(x_max - x_min) * 2.0, period_buf, 64)
-        period_label = period_buf.value.decode("utf-8", errors="replace")
-        if math.isfinite(period_val) and period_val > 1e-6:
-            period_label = restore_exact_symbol(period_val)
-
-        # 2. 7대 특징점 (단독 추출: g_root=None)
-        MAX_KP = 64
-        kp_buf = (GraphKeyPoint * MAX_KP)()
-        kp_cnt = self.lib.extract_graph_keypoints(root, None, x_min, x_max, kp_buf, MAX_KP)
-        keypoints = []
-        for i in range(kp_cnt):
-            kx = float(kp_buf[i].x)
-            kp_type = int(kp_buf[i].type)
-            if not math.isfinite(kx):
-                continue
-            ky = float(kp_buf[i].y) if kp_type == 6 else float(self.lib.eval_ast(root, kx))
-            if not math.isfinite(ky):
-                continue
-            if kp_type == 0 and abs(ky) > 1e-4:
-                continue
-            if any(abs(kx - p["x"]) < 1e-4 and abs(ky - p["y"]) < 1e-4 for p in keypoints):
-                continue
-            keypoints.append({
-                "type": kp_type if 0 <= kp_type <= 6 else 0,
-                "x": kx,
-                "y": ky,
-                "label": f"({restore_exact_symbol(kx)}, {restore_exact_symbol(ky)})",
-            })
-
-        # 3. 점근선 추출
-        vert_cands, nv_exprs, nv_types = extract_rational_asymptote_candidates(expr_str)
-        vert_xs = [v["x_val"] for v in vert_cands]
-        c_vert_arr = (c_double * len(vert_xs))(*vert_xs) if vert_xs else None
-        c_nv_exprs = (c_char_p * len(nv_exprs))(*[e.encode("utf-8") for e in nv_exprs]) if nv_exprs else None
-        c_nv_types = (c_int * len(nv_types))(*nv_types) if nv_types else None
-
-        MAX_ASYMP = 32
-        asymp_buf = (GAsymp * MAX_ASYMP)()
-        asymp_cnt = self.lib.calctech_analyze_asymptotes(
-            root, x_min, x_max, canvas_width_px,
-            c_vert_arr, len(vert_xs), c_nv_exprs, c_nv_types, len(nv_exprs),
-            asymp_buf, MAX_ASYMP,
+        return self.run_piecewise_pipeline(
+            raw_f_rhs=f_expr,
+            indep_var_f="x",
+            raw_g_rhs=g_expr,
+            indep_var_g="x",
+            x_range=x_range,
+            num_points=num_points,
+            canvas_width_px=canvas_width_px,
+            pi_mode=pi_mode,
+            scale_target=scale_target,
         )
-        asymptotes = []
-        for i in range(asymp_cnt):
-            eq_str = asymp_buf[i].equation.decode("utf-8", errors="replace")
-            a_type = asymp_buf[i].type
-            curve_y = None
-            if a_type in (2, 3) and "=" in eq_str:
-                rhs = eq_str.split("=", 1)[1].strip()
-                cand_ast = self.lib.calctech_parse_formula(rhs.encode("utf-8"))
-                if cand_ast:
-                    curve_y = np.zeros(num_points, dtype=np.float64)
-                    self.lib.sample_calculus_arrays(
-                        cand_ast, x_min, x_max, num_points,
-                        None, curve_y.ctypes.data_as(c_dbl_p), None, None, None
-                    )
-                    self.lib.free_ast(cand_ast)
-            asymptotes.append({
-                "type": a_type,
-                "value": asymp_buf[i].value,
-                "confirmed": asymp_buf[i].is_confirmed,
-                "equation": eq_str,
-                "curve_y": curve_y,
-            })
 
-        return keypoints, asymptotes, period_val, period_label
-    
-    def _run_with_c(self, f_expr, g_expr, x_range, num_points, canvas_width_px, pi_mode, scale_target):
+    def run_piecewise_pipeline(
+        self,
+        raw_f_rhs: str | None,
+        indep_var_f: str = "x",
+        raw_g_rhs: str | None = None,
+        indep_var_g: str = "x",
+        x_range=(-6.0, 6.0),
+        num_points=1600,
+        canvas_width_px=1000,
+        pi_mode=False,
+        scale_target=0,
+    ):
+        if not raw_f_rhs and not raw_g_rhs:
+            raise ValueError("최소 한 개 이상의 함수 수식을 입력해주세요.")
+
         x_min, x_max = float(x_range[0]), float(x_range[1])
-
-        f_root = self.lib.calctech_parse_formula(f_expr.encode("utf-8"))
-        if not f_root:
-            raise ValueError(f"[모듈 I 오류] 수식을 파싱할 수 없습니다: {f_expr}")
-
-        g_root = None
-        if g_expr and g_expr.strip():
-            g_root = self.lib.calctech_parse_formula(g_expr.encode("utf-8"))
-            if not g_root:
-                self.lib.free_ast(f_root)
-                raise ValueError(f"[모듈 I 오류] 보조함수 수식을 파싱할 수 없습니다: {g_expr}")
-
-        latex_buf = ctypes.create_string_buffer(512)
-        self.lib.ast_to_latex(f_root, latex_buf, 512)
-        f_latex = latex_buf.value.decode("utf-8", errors="replace")
-
         c_dbl_p = POINTER(c_double)
-        x_arr = np.zeros(num_points, dtype=np.float64)
-        y_arr = np.zeros(num_points, dtype=np.float64)
-        dy_arr = np.zeros(num_points, dtype=np.float64)
-        d2y_arr = np.zeros(num_points, dtype=np.float64)
-        int_arr = np.zeros(num_points, dtype=np.float64)
 
-        self.lib.sample_calculus_arrays(
-            f_root,
-            x_min,
-            x_max,
-            num_points,
-            x_arr.ctypes.data_as(c_dbl_p),
-            y_arr.ctypes.data_as(c_dbl_p),
-            dy_arr.ctypes.data_as(c_dbl_p),
-            d2y_arr.ctypes.data_as(c_dbl_p),
-            int_arr.ctypes.data_as(c_dbl_p),
-        )
+        pkt_f = self._build_single_curve_packet(raw_f_rhs, indep_var_f, x_range, num_points) if raw_f_rhs else None
+        try:
+            pkt_g = self._build_single_curve_packet(raw_g_rhs, indep_var_g, x_range, num_points) if raw_g_rhs else None
+        except Exception:
+            if pkt_f:
+                pkt_f["cleanup_fn"]()
+            raise
 
-        yg_arr, dyg_arr = None, None
-        if g_root:
-            yg_arr = np.zeros(num_points, dtype=np.float64)
-            dyg_arr = np.zeros(num_points, dtype=np.float64)
-            self.lib.sample_calculus_arrays(
-                g_root, x_min, x_max, num_points,
-                None, yg_arr.ctypes.data_as(c_dbl_p), dyg_arr.ctypes.data_as(c_dbl_p), None, None,
-            )
+        primary = pkt_f if pkt_f is not None else pkt_g
+        x_arr = primary["x"]
 
-        kp_f, asymp_f, per_val_f, per_lbl_f = self._extract_single_func_meta(
-            f_root, f_expr, x_min, x_max, canvas_width_px, num_points, c_dbl_p
-        )
-        kp_g, asymp_g, per_val_g, per_lbl_g = ([], [], float("nan"), "None")
+        # 두 함수 모두 존재할 때 교점(type == 5) 추출
         intersections = []
-        diff_root = None
-        if g_root:
-            kp_g, asymp_g, per_val_g, per_lbl_g = self._extract_single_func_meta(
-                g_root, g_expr, x_min, x_max, canvas_width_px, num_points, c_dbl_p
-            )
-
-            def _add_intersection(cand_x: float):
-                if not math.isfinite(cand_x) or not (x_min <= cand_x <= x_max):
-                    return
-                snap = round(cand_x * 10.0) / 10.0
-                if abs(cand_x - snap) < 1e-5:
-                    cand_x = snap
-                fy = float(self.lib.eval_ast(f_root, cand_x))
-                gy = float(self.lib.eval_ast(g_root, cand_x))
-                if math.isfinite(fy) and math.isfinite(gy) and abs(fy - gy) < 1e-4:
-                    if not any(abs(cand_x - p["x"]) < 1e-4 for p in intersections):
+        if pkt_f is not None and pkt_g is not None:
+            if pkt_f["root"] and pkt_g["root"]:
+                MAX_KP = 128
+                kp_buf = (GraphKeyPoint * MAX_KP)()
+                kp_cnt = self.lib.extract_graph_keypoints(
+                    pkt_f["root"], pkt_g["root"], x_min, x_max, kp_buf, MAX_KP
+                )
+                for i in range(kp_cnt):
+                    if int(kp_buf[i].type) == 5:
+                        ix, iy = float(kp_buf[i].x), float(kp_buf[i].y)
+                        if math.isfinite(pkt_f["eval_fn"](ix)) and math.isfinite(pkt_g["eval_fn"](ix)):
+                            intersections.append({
+                                "type": 5,
+                                "x": ix,
+                                "y": iy,
+                                "label": kp_buf[i].label.decode("utf-8", errors="replace"),
+                            })
+            else:
+                # 한쪽 이상이 조건부(Piecewise) 수식일 때 수치 격자 교점 탐색
+                diff = pkt_f["y"] - pkt_g["y"]
+                valid = np.isfinite(diff[:-1]) & np.isfinite(diff[1:]) & (np.abs(diff[1:] - diff[:-1]) < 50.0)
+                for i in np.where(valid & ((diff[:-1] * diff[1:]) <= 0.0))[0]:
+                    d1, d2 = float(diff[i]), float(diff[i + 1])
+                    ix = float(x_arr[i]) if abs(d2 - d1) < 1e-12 else float(x_arr[i] - d1 * (x_arr[i + 1] - x_arr[i]) / (d2 - d1))
+                    iy = float(pkt_f["eval_fn"](ix))
+                    if math.isfinite(iy) and all(abs(ix - p["x"]) > 1e-3 for p in intersections):
                         intersections.append({
                             "type": 5,
-                            "x": cand_x,
-                            "y": fy,
-                            "label": f"({restore_exact_symbol(cand_x)}, {restore_exact_symbol(fy)})",
+                            "x": ix,
+                            "y": iy,
+                            "label": f"({restore_exact_symbol(ix)}, {restore_exact_symbol(iy)})",
                         })
 
-            # 1) 1,600샘플 차배열(y_arr - yg_arr) 부호 반전 및 경계 영점 탐색 + C eval_ast 이분법 보정
-            diff_arr = y_arr - yg_arr
-            for i in range(num_points - 1):
-                d1, d2 = float(diff_arr[i]), float(diff_arr[i + 1])
-                if not (math.isfinite(d1) and math.isfinite(d2)):
-                    continue
-                if abs(d1) < 1e-9:
-                    _add_intersection(float(x_arr[i]))
-                elif d1 * d2 <= 0.0 and abs(d1 - d2) < 50.0:
-                    lo, hi = float(x_arr[i]), float(x_arr[i + 1])
-                    flo = d1
-                    for _ in range(50):
-                        mid = 0.5 * (lo + hi)
-                        fmid = float(self.lib.eval_ast(f_root, mid)) - float(self.lib.eval_ast(g_root, mid))
-                        if not math.isfinite(fmid):
-                            break
-                        if flo * fmid <= 0.0:
-                            hi = mid
-                        else:
-                            lo = mid
-                            flo = fmid
-                    _add_intersection(0.5 * (lo + hi))
+        # 동적 축 스케일 계산 (f와 g 모두 대칭 반영)
+        y_f_arr = pkt_f["y"] if pkt_f else None
+        y_g_arr = pkt_g["y"] if pkt_g else None
+        root_f = pkt_f["root"] if pkt_f else None
+        root_g = pkt_g["root"] if pkt_g else None
 
-            # 2) 접점(부호 반전 없이 스치는 경우) 보완: 차함수 AST의 극값 중 h(x) ≈ 0인 점 추출
-            # 차함수 h(x) = f(x) - g(x) AST 생성 및 영점(교점·접점) 추출
-            diff_expr = f"({f_expr}) - ({g_expr})"
-            diff_root = self.lib.calctech_parse_formula(diff_expr.encode("utf-8"))
-            if diff_root:
-                MAX_KP = 64
-                dx_buf = (GraphKeyPoint * MAX_KP)()
-                dx_cnt = self.lib.extract_graph_keypoints(diff_root, None, x_min, x_max, dx_buf, MAX_KP)
-                for i in range(dx_cnt):
-                    k_type = int(dx_buf[i].type)
-                    # 차함수의 X절편(0) 또는 차함수의 극대/극소(2, 3) 중 함숫값 차이가 0인 접점
-                    if k_type in (0, 2, 3):
-                        kx = float(dx_buf[i].x)
-                        if not math.isfinite(kx):
-                            continue
-                        h_val = float(self.lib.eval_ast(diff_root, kx))
-                        fy = float(self.lib.eval_ast(f_root, kx))
-                        gy = float(self.lib.eval_ast(g_root, kx))
-                        if math.isfinite(h_val) and math.isfinite(fy) and math.isfinite(gy):
-                            if abs(h_val) < 1e-4 and abs(fy - gy) < 1e-4:
-                                if not any(abs(kx - p["x"]) < 1e-4 for p in intersections):
-                                    intersections.append({
-                                        "type": 5,
-                                        "x": kx,
-                                        "y": fy,
-                                        "label": f"({restore_exact_symbol(kx)}, {restore_exact_symbol(fy)})",
-                                    })
-                           
-        # 콤보박스 인덱스(0:주함수, 1:보조함수, 2:1:1) -> C 열거형(1:FOLLOW_F, 2:FOLLOW_G, 3:LOCK_1TO1)
-        if scale_target == 1 and g_root is None:
-            effective_target = 1  # 보조함수가 없으면 주함수 기준으로 폴백
+        if scale_target == 1 and pkt_g is not None:
+            effective_target = 2
+        elif pkt_f is not None:
+            effective_target = 1 if scale_target == 1 else (scale_target + 1)
         else:
-            effective_target = scale_target + 1
+            effective_target = 2
 
-        opt = ScaleOption(
-            x_unit_mode=0,  # 0: 자동 판별 (삼각함수 선형 인자면 π 눈금, 2πx면 10진 눈금)
-            scale_target=effective_target,
-            include_origin_y=True,
-            target_ticks=8,
-        )
-
+        opt = ScaleOption(x_unit_mode=0, scale_target=effective_target, include_origin_y=True, target_ticks=8)
         scale = self.lib.compute_dynamic_axis_scale(
-            f_root,
-            g_root,
-            x_min,
-            x_max,
-            y_arr.ctypes.data_as(c_dbl_p),
-            yg_arr.ctypes.data_as(c_dbl_p) if yg_arr is not None else None,
-            num_points,
-            ctypes.byref(opt),
+            root_f, root_g, x_min, x_max,
+            y_f_arr.ctypes.data_as(c_dbl_p) if y_f_arr is not None else None,
+            y_g_arr.ctypes.data_as(c_dbl_p) if y_g_arr is not None else None,
+            num_points, ctypes.byref(opt),
         )
+
+        # 선택된 기준 함수(f 또는 g) 단독 Y축 범위 및 π 눈금 보정
+        ref_pkt = pkt_g if (scale_target == 1 and pkt_g is not None) else (pkt_f if pkt_f is not None else pkt_g)
+        target_y = y_g_arr if (scale_target == 1 and y_g_arr is not None) else (y_f_arr if y_f_arr is not None else y_g_arr)
+
+        # 1) 삼각함수 주기가 실제로 탐지된 경우에만 π 눈금 허용
+        has_pi_period = (
+            ref_pkt is not None
+            and math.isfinite(ref_pkt["period_val"])
+            and ref_pkt["period_val"] > 1e-6
+            and abs((ref_pkt["period_val"] / math.pi) - round(ref_pkt["period_val"] / math.pi)) < 1e-3
+        )
+        scale.resolved_pi_x = 1 if has_pi_period else 0
+
+        # 2) f(x) 또는 g(x) 단독 기준일 때 해당 함수의 샘플 배열로 Y축 범위 확정
+        if target_y is not None and scale_target in (0, 1):
+            fin_y = target_y[np.isfinite(target_y) & (np.abs(target_y) < 1e5)]
+            if len(fin_y) > 0:
+                ylo, yhi = float(np.min(fin_y)), float(np.max(fin_y))
+                if abs(yhi - ylo) < 1e-6:
+                    ylo -= 1.0
+                    yhi += 1.0
+                pad = max((yhi - ylo) * 0.12, 0.5)
+                scale.y_min = min(ylo - pad, -0.5)
+                scale.y_max = max(yhi + pad, 0.5)
+                scale.y_tick_step = (scale.y_max - scale.y_min) / 8.0
+
         if scale_target == 2:
             y_mid = 0.5 * (scale.y_min + scale.y_max)
             plot_w = max(canvas_width_px - 96, 100)
@@ -783,301 +1811,195 @@ class CalcTechEngine:
             scale.y_tick_step = scale.x_tick_step
             scale.is_1to1_locked = 1
 
-        def c_eval(xv):
-            return self.lib.eval_ast(f_root, float(xv))
+        def _cleanup_all():
+            if pkt_f:
+                pkt_f["cleanup_fn"]()
+            if pkt_g:
+                pkt_g["cleanup_fn"]()
 
-        def c_eval_g(xv):
-            if not g_root:
-                return float("nan")
-            return self.lib.eval_ast(g_root, float(xv))
-
-        def c_eval_df(xv):
-            h = 1e-6
-            y_p = self.lib.eval_ast(f_root, float(xv) + h)
-            y_m = self.lib.eval_ast(f_root, float(xv) - h)
-            if not (math.isfinite(y_p) and math.isfinite(y_m)):
-                return float("nan")
-            return (y_p - y_m) / (2.0 * h)
-
-        def c_simpson_integrate(a, b):
-            return self.lib.num_integrate(f_root, float(a), float(b), 1000)
-
-        def c_simpson_integrate_g(a, b):
-            if not g_root:
-                return float("nan")
-            return self.lib.num_integrate(g_root, float(a), float(b), 1000)
-        
-        def c_sample_interval(lo, hi, n=300):
-            xs = np.zeros(n, dtype=np.float64)
-            ys = np.zeros(n, dtype=np.float64)
-            self.lib.sample_calculus_arrays(
-                f_root, float(lo), float(hi), n,
-                xs.ctypes.data_as(c_dbl_p), ys.ctypes.data_as(c_dbl_p),
-                None, None, None,
-            )
-            return xs, ys
-
-        def cleanup():
-            if f_root: self.lib.free_ast(f_root)
-            if g_root: self.lib.free_ast(g_root)
-            if diff_root: self.lib.free_ast(diff_root)
-        
+        nan_arr = np.full_like(x_arr, np.nan)
         return {
-            "engine": "C DLL 네이티브 커널",
-            "f_latex": f_latex,
+            "engine": "C DLL 네이티브 커널 (대칭 듀얼 파이프라인)",
+            "curves": {"f": pkt_f, "g": pkt_g},
+            "f_latex": primary["f_latex"],
             "x": x_arr,
-            "y": y_arr,
-            "dy": dy_arr,
-            "d2y": d2y_arr,
-            "int_y": int_arr,
-            "yg": yg_arr,
+            "y": pkt_f["y"] if pkt_f else nan_arr,
+            "dy": pkt_f["dy"] if pkt_f else nan_arr,
+            "d2y": pkt_f["d2y"] if pkt_f else nan_arr,
+            "int_y": pkt_f["int_y"] if pkt_f else nan_arr,
+            "yg": pkt_g["y"] if pkt_g else None,
+            "dyg": pkt_g["dy"] if pkt_g else None,
+            "d2yg": pkt_g["d2y"] if pkt_g else None,
             "scale": scale,
-            "keypoints": kp_f,
-            "asymptotes": asymp_f,
-            "period_val": per_val_f,
-            "period_label": per_lbl_f,
-            "eval_fn": c_eval,
-            "eval_g_fn": c_eval_g,
-            "eval_df_fn": c_eval_df,
-            "integrate_fn": c_simpson_integrate,
-            "integrate_g_fn": c_simpson_integrate_g,
-            "sample_interval_fn": c_sample_interval,
-            "cleanup_fn": cleanup,
-            "f_expr": f_expr,
-            "g_expr": g_expr,
-            "dyg": dyg_arr,
-            "keypoints_f": kp_f,
-            "asymptotes_f": asymp_f,
-            "period_val_f": per_val_f,
-            "period_label_f": per_lbl_f,
-            "keypoints_g": kp_g,
-            "asymptotes_g": asymp_g,
-            "period_val_g": per_val_g,
-            "period_label_g": per_lbl_g,
+            "keypoints": primary["keypoints"],
+            "keypoints_f": pkt_f["keypoints"] if pkt_f else [],
+            "keypoints_g": pkt_g["keypoints"] if pkt_g else [],
+            "asymptotes": primary["asymptotes"],
+            "asymptotes_f": pkt_f["asymptotes"] if pkt_f else [],
+            "asymptotes_g": pkt_g["asymptotes"] if pkt_g else [],
+            "endpoints_f": pkt_f["endpoints"] if pkt_f else [],
+            "endpoints_g": pkt_g["endpoints"] if pkt_g else [],
             "intersections": intersections,
-            
+            "period_val": primary["period_val"],
+            "period_label": primary["period_label"],
+            "period_val_f": pkt_f["period_val"] if pkt_f else float("nan"),
+            "period_label_f": pkt_f["period_label"] if pkt_f else "None",
+            "period_val_g": pkt_g["period_val"] if pkt_g else float("nan"),
+            "period_label_g": pkt_g["period_label"] if pkt_g else "None",
+            "eval_fn": pkt_f["eval_fn"] if pkt_f else (lambda _: float("nan")),
+            "eval_g_fn": pkt_g["eval_fn"] if pkt_g else (lambda _: float("nan")),
+            "eval_df_fn": pkt_f["eval_df_fn"] if pkt_f else (lambda _: float("nan")),
+            "eval_dg_fn": pkt_g["eval_df_fn"] if pkt_g else (lambda _: float("nan")),
+            "integrate_fn": pkt_f["integrate_fn"] if pkt_f else (lambda a, b: float("nan")),
+            "integrate_g_fn": pkt_g["integrate_fn"] if pkt_g else (lambda a, b: float("nan")),
+            "sample_interval_fn": pkt_f["sample_interval_fn"] if pkt_f else (lambda lo, hi, n=300: (np.linspace(lo, hi, n), np.full(n, np.nan))),
+            "sample_interval_g_fn": pkt_g["sample_interval_fn"] if pkt_g else (lambda lo, hi, n=300: (np.linspace(lo, hi, n), np.full(n, np.nan))),
+            "cleanup_fn": _cleanup_all,
+            "f_expr": raw_f_rhs or "",
+            "g_expr": raw_g_rhs,
         }
-    
-    def _run_with_sympy(self, f_expr, g_expr, x_range, num_points, pi_mode):
-        if not HAS_SYMPY:
-            raise RuntimeError("C DLL이 없고 SymPy도 설치되어 있지 않습니다.")
+# endregion
 
-        x_min, x_max = float(x_range[0]), float(x_range[1])
-        x_sym = sp.Symbol("x", real=True)
-        try:
-            f_sym = sp.sympify(f_expr.replace("^", "**"))
-        except Exception as e:
-            raise ValueError(f"수식 파싱 오류 ({f_expr}): {e}")
+# region 4. PyQt6 통합 벡터 캔버스 (DraggablePIPWidget, CalcTechIntegratedCanvas 클래스 & PIPMension 클래스 존재)
+def _format_pip_val(val: float) -> str:
+    """PIP 격자 보간 오차(-267/85 등) 방지를 위해 π 유리수 배수를 최우선 복원"""
+    if not math.isfinite(val):
+        return "NaN"
+    if abs(val) < 1e-3:
+        return "0"
+    # 1순위: π의 유리수 배수 검사 (격자 오차 허용폭 1.5e-3)
+    pi_ratio = val / math.pi
+    frac_pi = Fraction(pi_ratio).limit_denominator(12)
+    if abs(pi_ratio - float(frac_pi)) < 1e-4 and frac_pi.numerator != 0:
+        num, den = frac_pi.numerator, frac_pi.denominator
+        sign = "-" if num < 0 else ""
+        anum = abs(num)
+        num_s = "" if anum == 1 else str(anum)
+        return f"{sign}{num_s}π" if den == 1 else f"{sign}{num_s}π/{den}"
+    # 2순위: 일반 유리수·무리수 엄격 복원 (267/85 오탐 방지용 eps=1e-5)
+    return restore_symbolic_irrational(val, eps=1e-5)
 
-        df_sym = sp.diff(f_sym, x_sym)
-        d2f_sym = sp.diff(df_sym, x_sym)
+@dataclass
+class _AnchorCacheEntry:
+    formula_key: str
+    anchor_center: float
+    period: float | None = None
+    phase: float = 0.0
+    # (x, y) 좌표 및 (x, y) 라벨을 한 번 확정되면 바꾸지 않고 보관
+    fixed_points: dict[str, tuple[float, float]] = field(default_factory=dict)
+    fixed_labels: dict[str, str] = field(default_factory=dict)
 
-        f_np = sp.lambdify(x_sym, f_sym, "numpy")
-        df_np = sp.lambdify(x_sym, df_sym, "numpy")
-        d2f_np = sp.lambdify(x_sym, d2f_sym, "numpy")
+class FeatureAnchorFilter:
+    """
+    1) 줌/팬 시 특징점 좌표·복원 라벨 고정 및 점근선 발산 노이즈 필터링
+    2) 주기함수일 때 기준 주기 중심 기준 좌우 +-neighbor_cycles 주기(기본 +-1.5*T)만 심화정보 노출
+    """
 
-        x_arr = np.linspace(x_min, x_max, num_points)
+    def __init__(self, neighbor_cycles: int = 1, asymptote_y_cap: float = 500.0):
+        self.neighbor_cycles = max(0, int(neighbor_cycles))
+        self.asymptote_y_cap = float(asymptote_y_cap)
+        self._cache: _AnchorCacheEntry | None = None
 
-        def safe_vec(fn, arr):
-            with np.errstate(all="ignore"):
-                out = np.asarray(fn(arr), dtype=float)
-                if out.ndim == 0:
-                    out = np.full_like(arr, float(out))
-                out[~np.isfinite(out)] = np.nan
-                out[np.abs(out) > 1e5] = np.nan
-                return out
+    def reset(self):
+        self._cache = None
 
-        y_arr = safe_vec(f_np, x_arr)
-        dy_arr = safe_vec(df_np, x_arr)
-        d2y_arr = safe_vec(d2f_np, x_arr)
+    @staticmethod
+    def make_formula_key(f_expr: str, g_expr: str = "") -> str:
+        return f"{f_expr.strip()}||{g_expr.strip()}"
 
-        yg_arr = None
-        if g_expr and g_expr.strip():
-            try:
-                g_sym = sp.sympify(g_expr.replace("^", "**"))
-            except Exception as e:
-                raise ValueError(f"보조함수 파싱 오류 ({g_expr}): {e}")
-            yg_arr = safe_vec(sp.lambdify(x_sym, g_sym, "numpy"), x_arr)
+    def _is_valid_point(self, x: float, y: float, y_limit: float) -> bool:
+        if not (math.isfinite(x) and math.isfinite(y)):
+            return False
+        # 점근선 근처에서 y값이 폭주해 극값/무리수 복원을 망가뜨리는 샘플 차단
+        return abs(y) <= y_limit
 
-        valid_y = y_arr[np.isfinite(y_arr)]
-        if len(valid_y) > 0:
-            lo, hi = np.percentile(valid_y, [3, 97])
-            pad = max((hi - lo) * 0.25, 2.0)
-            y_min, y_max = float(min(lo - pad, -1.0)), float(max(hi + pad, 1.0))
-        else:
-            y_min, y_max = -5.0, 5.0
-
-        x_step = (math.pi / 2.0) if pi_mode else (x_max - x_min) / 8.0
-        y_step = (y_max - y_min) / 8.0
-        scale = AScale(
-            x_min=x_min,
-            x_max=x_max,
-            y_min=y_min,
-            y_max=y_max,
-            x_tick_step=x_step,
-            y_tick_step=y_step,
-            resolved_pi_x=(1 if pi_mode else 0),
-            is_1to1_locked=0,
+    def prepare_cycle_window(
+        self,
+        formula_key: str,
+        x_min: float,
+        x_max: float,
+        period: float | None = None,
+        phase: float = 0.0,
+    ) -> tuple[float, float]:
+        """
+        현재 화면의 유효 심화정보 탐색 구간 [win_lo, win_hi]을 반환합니다.
+        수식이 바뀌면 초기화하고, 주기함수면 기준 주기 중심에서 +-1.5*T 범위로 제한합니다.
+        """
+        view_center = 0.5 * (x_min + x_max)
+        valid_period = (
+            period is not None
+            and math.isfinite(period)
+            and period > 1e-9
+            and (x_max - x_min) / period < 200.0  # 극단적 줌아웃 시 과밀 방지
         )
 
-        keypoints = []
-        if x_min <= 0.0 <= x_max:
-            try:
-                y0 = float(f_sym.subs(x_sym, 0).evalf())
-                if math.isfinite(y0):
-                    keypoints.append({
-                        "type": 1,
-                        "x": 0.0,
-                        "y": y0,
-                        "label": f"(0, {restore_symbolic_irrational(y0)})",
-                    })
-            except Exception:
-                pass
-
-        for idx in range(num_points - 1):
-            if np.isfinite(y_arr[idx]) and np.isfinite(y_arr[idx + 1]) and y_arr[idx] * y_arr[idx + 1] <= 0:
-                rx = 0.5 * (x_arr[idx] + x_arr[idx + 1])
-                if abs(y_arr[idx]) < 1.0:
-                    keypoints.append({
-                        "type": 0,
-                        "x": rx,
-                        "y": 0.0,
-                        "label": f"({restore_symbolic_irrational(rx)}, 0)",
-                    })
-            if np.isfinite(dy_arr[idx]) and np.isfinite(dy_arr[idx + 1]) and dy_arr[idx] * dy_arr[idx + 1] <= 0:
-                ex = 0.5 * (x_arr[idx] + x_arr[idx + 1])
-                ey = float(f_np(ex))
-                if math.isfinite(ey) and abs(dy_arr[idx]) < 5.0:
-                    kp_t = 2 if d2y_arr[idx] < 0 else 3
-                    keypoints.append({
-                        "type": kp_t,
-                        "x": ex,
-                        "y": ey,
-                        "label": f"({restore_symbolic_irrational(ex)}, {restore_symbolic_irrational(ey)})",
-                    })
-            if yg_arr is not None:
-                d1 = y_arr[idx] - yg_arr[idx]
-                d2 = y_arr[idx + 1] - yg_arr[idx + 1]
-                if np.isfinite(d1) and np.isfinite(d2) and d1 * d2 <= 0 and abs(d1) < 2.0:
-                    ix = 0.5 * (x_arr[idx] + x_arr[idx + 1])
-                    iy = float(f_np(ix))
-                    if math.isfinite(iy):
-                        keypoints.append({
-                            "type": 5,
-                            "x": ix,
-                            "y": iy,
-                            "label": f"({restore_symbolic_irrational(ix)}, {restore_symbolic_irrational(iy)})",
-                        })
-
-        vert_cands, nv_rhs, nv_types = extract_rational_asymptote_candidates(f_expr)
-        asymptotes = []
-        for v in vert_cands:
-            if v["is_hole_candidate"]:
-                try:
-                    lim_y = float(sp.limit(f_sym, x_sym, v["x_val"]).evalf())
-                    keypoints.append({
-                        "type": 6,
-                        "x": v["x_val"],
-                        "y": lim_y,
-                        "label": f"({v['symbolic']}, {restore_symbolic_irrational(lim_y)})",
-                    })
-                except Exception:
-                    pass
+        if self._cache is None or self._cache.formula_key != formula_key:
+            # 최초 입력 시 원점(0) 부근(화면에 0이 없으면 현재 화면 중심)을 기준 주기로 고정
+            init_anchor = 0.0 if (x_min <= 0.0 <= x_max) else view_center
+            if valid_period:
+                anchor_center = phase + round((init_anchor - phase) / period) * period
             else:
-                asymptotes.append({
-                    "type": 0,
-                    "value": v["x_val"],
-                    "confirmed": True,
-                    "equation": f"x = {v['symbolic']}",
-                    "curve_y": None,
-                })
+                anchor_center = init_anchor
 
-        for rhs, a_type in zip(nv_rhs, nv_types):
-            q_sym = sp.sympify(rhs.replace("^", "**"))
-            q_val = float(q_sym.evalf()) if a_type == 1 else float("nan")
-            q_curve = safe_vec(sp.lambdify(x_sym, q_sym, "numpy"), x_arr) if a_type in (2, 3) else None
-            asymptotes.append({
-                "type": a_type,
-                "value": q_val,
-                "confirmed": True,
-                "equation": f"y = {rhs}",
-                "curve_y": q_curve,
-            })
+            self._cache = _AnchorCacheEntry(
+                formula_key=formula_key,
+                anchor_center=anchor_center,
+                period=period if valid_period else None,
+                phase=phase,
+            )
+        elif valid_period:
+            # 캔버스를 옮겨 현재 화면 중심이 기준 주기 중심에서 0.75*T 이상 벗어나면 기준 주기 이동
+            p = period
+            if abs(view_center - self._cache.anchor_center) > 0.75 * p:
+                self._cache.anchor_center = phase + round((view_center - phase) / p) * p
+            self._cache.period = p
+            self._cache.phase = phase
+        else:
+            self._cache.period = None
 
-        def py_eval(xv):
-            try:
-                v = float(f_np(xv))
-                return v if math.isfinite(v) else float("nan")
-            except Exception:
-                return float("nan")
+        if self._cache.period is not None:
+            p = self._cache.period
+            half_span = (self.neighbor_cycles + 0.5) * p
+            c = self._cache.anchor_center
+            return (c - half_span, c + half_span)
 
-        def py_eval_df(xv):
-            try:
-                v = float(df_np(xv))
-                return v if math.isfinite(v) else float("nan")
-            except Exception:
-                return float("nan")
+        return (x_min, x_max)
 
-        def py_integrate(a, b):
-            xs = np.linspace(a, b, 500)
-            ys = safe_vec(f_np, xs)
-            ys = np.nan_to_num(ys, nan=0.0)
-            return float(np.trapezoid(ys, xs) if hasattr(np, "trapezoid") else np.trapz(ys, xs))
+    def lock_point(
+        self,
+        bucket: str,
+        index_key: str,
+        x: float,
+        y: float,
+        label: str = "",
+        y_span: float = 20.0,
+    ) -> tuple[bool, float, float, str]:
+        """
+        특징점 좌표를 최초 1회 고정하고 이후 줌/팬에서는 동일 좌표를 반환합니다.
+        반환값: (유효여부, 고정x, 고정y, 고정라벨)
+        """
+        assert self._cache is not None, "prepare_cycle_window()를 먼저 호출하세요."
+        y_limit = max(self.asymptote_y_cap, abs(y_span) * 15.0)
+        full_key = f"{bucket}:{index_key}"
 
-        def py_integrate_g(a, b):
-            if g_expr is None or not g_expr.strip():
-                return float("nan")
-            xs = np.linspace(a, b, 500)
-            ys = safe_vec(sp.lambdify(x_sym, g_sym, "numpy"), xs)
-            ys = np.nan_to_num(ys, nan=0.0)
-            return float(np.trapezoid(ys, xs) if hasattr(np, "trapezoid") else np.trapz(ys, xs))
-        
-        def py_sample_interval(lo, hi, n=300):
-            xs = np.linspace(lo, hi, n)
-            ys = safe_vec(f_np, xs)
-            return xs, ys
+        if full_key in self._cache.fixed_points:
+            fx, fy = self._cache.fixed_points[full_key]
+            flabel = self._cache.fixed_labels.get(full_key, label)
+            return (True, fx, fy, flabel)
 
-        return {
-            "engine": "Python/SymPy 폴백 엔진",
-            "f_expr": f_expr,
-            "f_latex": sp.latex(f_sym),
-            "g_expr": g_expr,
-            "x": x_arr,
-            "y": y_arr,
-            "dy": dy_arr,
-            "d2y": d2y_arr,
-            "yg": yg_arr,
-            "scale": scale,
-            "period_val": 0.0,
-            "period_label": "None",
-            "keypoints": keypoints,
-            "asymptotes": asymptotes,
-            "eval_fn": py_eval,
-            "eval_df_fn": py_eval_df,
-            "integrate_fn": py_integrate,
-            "integrate_g_fn": py_integrate_g,
-            "sample_interval_fn": py_sample_interval,
-            "cleanup_fn": lambda: None,
-            "eval_g_fn": lambda _: float("nan"), 
-            "dyg": None, 
-            "keypoints_f": keypoints, 
-            "asymptotes_f": asymptotes, 
-            "period_val_f": 0.0, 
-            "period_label_f": "None", 
-            "keypoints_g": [], 
-            "asymptotes_g": [], 
-            "period_val_g": 0.0, 
-            "period_label_g": "None", 
-            "intersections": []
-        }
+        if not self._is_valid_point(x, y, y_limit):
+            return (False, x, y, label)
 
-# 4. PyQt6 통합 벡터 캔버스 (마우스 줌/팬/클릭 + 레이어 토글 + PIP 서브캔버스)
+        self._cache.fixed_points[full_key] = (float(x), float(y))
+        self._cache.fixed_labels[full_key] = label
+        return (True, float(x), float(y), label)
+    
 class DraggablePIPWidget(QWidget):
-    """프로토타입 계승: 메인 캔버스 위에 떠서 드래그 이동 가능한 플로팅 PIP 미니 창"""
+    """플로팅 PIP 미니 창 (특징점·점근선 오버레이 + 드래그 이동 + 연쇄 클릭 지원)"""
 
     def __init__(self, parent, title: str, on_close=None, on_inner_click=None):
         super().__init__(parent)
-        self.setFixedSize(330, 225)
+        self.setFixedSize(340, 235)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.OpenHandCursor)
 
@@ -1085,22 +2007,23 @@ class DraggablePIPWidget(QWidget):
         self.badge_text = ""
         self.on_close = on_close
         self.on_inner_click = on_inner_click
-        self.ys2 = np.array([])       # 보조 비교 곡선 (MVT 평균변화율, 현의 길이 등)
-        self.discrete_steps = False   # True면 이산 스텝 꺾은선 + 점 마커 렌더링
+        self.ys2 = np.array([])
+        self.discrete_steps = False
 
-        # 데이터 버퍼 (회색 점선 가이드 곡선 & 현재 t 위치)
         self.xs = np.array([])
         self.ys = np.array([])
         self.curr_t = 0.0
         self.curr_val = float("nan")
         self.y_label = ""
 
-        # 드래그 상태
+        # PIP 내부 특징점 및 수직 점근선 버퍼
+        self.pip_keypoints: list[dict] = []
+        self.pip_asymp_xs: list[float] = []
+
         self._dragging = False
         self._drag_offset = QPointF()
         self._press_pos = QPointF()
 
-        # 우측 상단 닫기 버튼 [×]
         self.btn_close = QPushButton("×", self)
         self.btn_close.setGeometry(self.width() - 26, 4, 20, 20)
         self.btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1115,6 +2038,33 @@ class DraggablePIPWidget(QWidget):
         if self.on_close:
             self.on_close(self)
 
+    def _extract_pip_features(self):
+        """PIP 샘플 배열(xs, ys)에서 X절편, 극대/극소 벡터 추출"""
+        self.pip_keypoints.clear()
+        self.pip_asymp_xs.clear()
+        if self.discrete_steps or len(self.xs) < 10:
+            return
+
+        xs, ys = self.xs, self.ys
+        finite = np.isfinite(ys[:-1]) & np.isfinite(ys[1:])
+        jump_ok = np.abs(ys[1:] - ys[:-1]) < 25.0
+
+        # X절편 (부호 반전 구간)
+        zero_idx = np.where(finite & jump_ok & ((ys[:-1] * ys[1:]) <= 0.0))[0]
+        for i in zero_idx[:8]:
+            denom = ys[i + 1] - ys[i]
+            rx = float(xs[i] - ys[i] * (xs[i + 1] - xs[i]) / denom) if abs(denom) > 1e-12 else float(xs[i])
+            self.pip_keypoints.append({"type": 0, "x": rx, "y": 0.0, "label": f"({_format_pip_val(rx)}, 0)"})
+
+        # 극대(2) · 극소(3)
+        dy = np.gradient(ys, xs)
+        dfin = np.isfinite(dy[:-1]) & np.isfinite(dy[1:]) & jump_ok
+        ext_idx = np.where(dfin & ((dy[:-1] * dy[1:]) <= 0.0))[0]
+        for i in ext_idx[:8]:
+            ex, ey = float(xs[i]), float(ys[i])
+            kp_t = 2 if dy[i] > 0 else 3
+            self.pip_keypoints.append({"type": kp_t, "x": ex, "y": ey, "label": f"({_format_pip_val(ex)}, {_format_pip_val(ey)})"})
+
     def update_data(self, xs, ys, curr_t: float, curr_val: float, badge_text: str = "", y_label: str = "", ys2=None, discrete_steps: bool = False):
         self.xs = np.asarray(xs, dtype=float)
         self.ys = np.asarray(ys, dtype=float)
@@ -1124,6 +2074,7 @@ class DraggablePIPWidget(QWidget):
         self.curr_val = curr_val
         self.badge_text = badge_text
         self.y_label = y_label
+        self._extract_pip_features()
         self.update()
 
     def mousePressEvent(self, event):
@@ -1146,7 +2097,6 @@ class DraggablePIPWidget(QWidget):
         if event.button() == Qt.MouseButton.LeftButton:
             self._dragging = False
             self.setCursor(Qt.CursorShape.OpenHandCursor)
-            # 드래그가 아닌 제자리 클릭이면 연쇄 트리거 실행 (예: f' 클릭 -> f'' PIP 생성)
             if (event.position() - self._press_pos).manhattanLength() < 4 and self.on_inner_click:
                 self.on_inner_click()
 
@@ -1154,12 +2104,10 @@ class DraggablePIPWidget(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-        # 1. 반투명 다크 배경 & 테두리
-        p.setBrush(QBrush(QColor(22, 25, 32, 242)))
+        p.setBrush(QBrush(QColor(22, 25, 32, 244)))
         p.setPen(QPen(QColor("#4b5563"), 1.3))
         p.drawRoundedRect(QRectF(0.5, 0.5, self.width() - 1, self.height() - 1), 8, 8)
 
-        # 2. 상단 타이틀 & 수치 배지
         p.setPen(QColor("#e5e7eb"))
         p.setFont(QFont("Malgun Gothic", 8, QFont.Weight.Bold))
         header = f"{self.title}  [{self.badge_text}]" if self.badge_text else self.title
@@ -1172,16 +2120,21 @@ class DraggablePIPWidget(QWidget):
         if len(self.xs) < 2:
             return
 
-        valid_y = self.ys[np.isfinite(self.ys)]
+        valid_mask = np.isfinite(self.ys)
+        valid_y = self.ys[valid_mask]
         if len(valid_y) == 0:
             return
 
-        x_min, x_max = float(self.xs[0]), float(self.xs[-1])
+        valid_x = self.xs[valid_mask]
+        x_min, x_max = float(valid_x[0]), float(valid_x[-1])
+        if abs(x_max - x_min) < 1e-6:
+            x_min, x_max = float(self.xs[0]), float(self.xs[-1])
+
         y_lo, y_hi = float(np.percentile(valid_y, 2)), float(np.percentile(valid_y, 98))
         if abs(y_hi - y_lo) < 1e-6:
             y_lo -= 1.0
             y_hi += 1.0
-        pad = (y_hi - y_lo) * 0.18
+        pad = (y_hi - y_lo) * 0.20
         y_min, y_max = y_lo - pad, y_hi + pad
 
         def to_pt(xv, yv):
@@ -1189,15 +2142,27 @@ class DraggablePIPWidget(QWidget):
             sy = plot.bottom() - (yv - y_min) / max(y_max - y_min, 1e-9) * plot.height()
             return QPointF(sx, sy)
 
-        # 3. 0 기준축
         p.save()
         p.setClipRect(plot)
+
+        # 0 기준축
         if y_min <= 0 <= y_max:
             y0 = to_pt(x_min, 0).y()
             p.setPen(QPen(QColor("#4b5563"), 1.0))
             p.drawLine(QPointF(plot.left(), y0), QPointF(plot.right(), y0))
+        if x_min <= 0 <= x_max:
+            x0 = to_pt(0, y_min).x()
+            p.setPen(QPen(QColor("#374151"), 1.0, Qt.PenStyle.DotLine))
+            p.drawLine(QPointF(x0, plot.top()), QPointF(x0, plot.bottom()))
 
-        # 4. 회색 점선 가이드 곡선 (전체 구간 미리보기)
+        # 수직 점근선 렌더링
+        p.setPen(QPen(QColor("#ef4444"), 1.2, Qt.PenStyle.DotLine))
+        for ax in self.pip_asymp_xs:
+            if x_min <= ax <= x_max:
+                px_a = to_pt(ax, 0).x()
+                p.drawLine(QPointF(px_a, plot.top()), QPointF(px_a, plot.bottom()))
+
+        # 파생함수 메인 곡선
         guide_path = QPainterPath()
         pen_down = False
         for xv, yv in zip(self.xs, self.ys):
@@ -1215,7 +2180,7 @@ class DraggablePIPWidget(QWidget):
         p.setPen(QPen(QColor("#9ca3af"), 1.6, Qt.PenStyle.DotLine))
         p.drawPath(guide_path)
 
-        # 4-1. 보조 비교 곡선(ys2)이 있으면 보라색 파선으로 표시
+        # 보조 비교 곡선(ys2)
         if len(self.ys2) == len(self.xs):
             aux_path = QPainterPath()
             pen_down = False
@@ -1232,7 +2197,7 @@ class DraggablePIPWidget(QWidget):
             p.setPen(QPen(QColor("#a855f7"), 1.4, Qt.PenStyle.DashLine))
             p.drawPath(aux_path)
 
-        # 4-2. 이산 스텝 모드(뉴턴-랩슨 등)면 반복 지점마다 파란 원 마커 표시
+        # 이산 스텝 모드
         if self.discrete_steps:
             p.setBrush(QBrush(QColor("#60a5fa")))
             p.setPen(Qt.PenStyle.NoPen)
@@ -1240,7 +2205,39 @@ class DraggablePIPWidget(QWidget):
                 if math.isfinite(yv):
                     p.drawEllipse(to_pt(xv, yv), 3.0, 3.0)
 
-        # 5. 현재 기준점 t 십자 점선 + 형광 녹색 실시간 점 (#22c55e)
+        # PIP 특징점 (X절편, 극대, 극소) 마커 및 겹침 회피 라벨
+        placed_boxes = []
+        p.setFont(QFont("Consolas", 7, QFont.Weight.Bold))
+        for kp in self.pip_keypoints:
+            if not (x_min <= kp["x"] <= x_max and y_min <= kp["y"] <= y_max):
+                continue
+            kpt = to_pt(kp["x"], kp["y"])
+            _, col_hex, shape = KP_TYPE_STYLES.get(kp["type"], ("점", "#22c55e", "circle"))
+            col = QColor(col_hex)
+            p.setBrush(QBrush(col))
+            p.setPen(QPen(QColor("#ffffff"), 1.0))
+            r = 3.8
+            if shape == "triangle_up":
+                p.drawPolygon(QPolygonF([QPointF(kpt.x(), kpt.y() - r * 1.3), QPointF(kpt.x() - r, kpt.y() + r), QPointF(kpt.x() + r, kpt.y() + r)]))
+            elif shape == "triangle_down":
+                p.drawPolygon(QPolygonF([QPointF(kpt.x(), kpt.y() + r * 1.3), QPointF(kpt.x() - r, kpt.y() - r), QPointF(kpt.x() + r, kpt.y() - r)]))
+            else:
+                p.drawEllipse(kpt, r, r)
+
+            lbl = kp["label"]
+            lw = max(len(lbl) * 5.8 + 6, 38)
+            for ox, oy in ((5, -14), (5, 3), (-lw - 4, -14), (-lw - 4, 3)):
+                cand = QRectF(kpt.x() + ox, kpt.y() + oy, lw, 13)
+                if plot.contains(cand) and not any(cand.intersects(b) for b in placed_boxes):
+                    placed_boxes.append(cand)
+                    p.setBrush(QBrush(QColor(18, 20, 26, 210)))
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.drawRoundedRect(cand, 2, 2)
+                    p.setPen(col)
+                    p.drawText(cand, Qt.AlignmentFlag.AlignCenter, lbl)
+                    break
+
+        # 현재 기준점 t 십자 점선 + 형광 녹색 실시간 점
         if x_min <= self.curr_t <= x_max and math.isfinite(self.curr_val):
             cpt = to_pt(self.curr_t, self.curr_val)
             p.setPen(QPen(QColor("#6b7280"), 1.0, Qt.PenStyle.DashLine))
@@ -1252,7 +2249,7 @@ class DraggablePIPWidget(QWidget):
             p.drawEllipse(cpt, 5.0, 5.0)
         p.restore()
 
-        # 6. 축 눈금 라벨
+        # 축 눈금 라벨
         p.setPen(QColor("#9ca3af"))
         p.setFont(QFont("Consolas", 7))
         p.drawText(QRectF(2, plot.top() - 4, 32, 14), Qt.AlignmentFlag.AlignRight, f"{y_max:.2g}")
@@ -1260,12 +2257,319 @@ class DraggablePIPWidget(QWidget):
         p.drawText(QRectF(plot.left(), plot.bottom() + 2, 50, 14), Qt.AlignmentFlag.AlignLeft, f"{x_min:.2g}")
         p.drawText(QRectF(plot.right() - 50, plot.bottom() + 2, 50, 14), Qt.AlignmentFlag.AlignRight, f"{x_max:.2g}")
 
+def compute_pip_symbolic_formulas(
+    pkt: dict,
+    mode_id: int,
+    t: float,
+    param_n: int = 4,
+    sub_mode: str = "default",
+    target: str = "f",
+) -> list[tuple[str, str]]:
+    """현재 PIP 모드의 파생함수 수식 목록 [(헤더 타이틀, LaTeX 문자열), ...] 생성"""
+    use_g = (target == "g" and pkt.get("meta2") is not None)
+    m1 = (pkt.get("meta2") if use_g else pkt.get("meta1")) or {}
+    fallback_expr = pkt.get("g_expr") if use_g else pkt.get("f_expr", "")
+    rhs = m1.get("rhs_display", fallback_expr or "")
+    iv = m1.get("indep_var", "x")
+    default_fn = "g" if use_g else "f"
+    f_lbl = m1.get("func_label", f"{default_fn}({iv})")
+    base_name = f_lbl.split("(")[0] if "(" in f_lbl else default_fn
+
+    f_tex, d1_tex, d2_tex = "", "", ""
+    if HAS_SYMPY and rhs:
+        try:
+            v_sym = sp.Symbol(iv, real=True)
+            local_syms = {"e": sp.E, "pi": sp.pi, "ln": sp.log, "exp": sp.exp, "frac": lambda a, b: a / b, iv: v_sym}
+
+            if {"low_expr", "high_expr", "integrand_expr", "dummy_var"}.issubset(m1.keys()):
+                t_sym = sp.Symbol(m1["dummy_var"], real=True)
+                loc = {**local_syms, m1["dummy_var"]: t_sym}
+                low_sym = _parse_calc_expr(m1["low_expr"].replace("^", "**"), loc)
+                high_sym = _parse_calc_expr(m1["high_expr"].replace("^", "**"), loc)
+                body_sym = _parse_calc_expr(m1["integrand_expr"].replace("^", "**"), loc)
+                expr_sym = sp.Integral(body_sym, (t_sym, low_sym, high_sym))
+                diff1 = sp.simplify(
+                    body_sym.subs(t_sym, high_sym) * sp.diff(high_sym, v_sym)
+                    - body_sym.subs(t_sym, low_sym) * sp.diff(low_sym, v_sym)
+                )
+            else:
+                expr_sym = _parse_calc_expr(_normalize_constants(rhs).replace("^", "**"), local_syms)
+                diff1 = sp.simplify(sp.diff(expr_sym, v_sym))
+
+            diff2 = sp.simplify(sp.diff(diff1, v_sym))
+            f_tex = _sympy_to_mpl_latex(expr_sym)
+            d1_tex = _sympy_to_mpl_latex(diff1)
+            d2_tex = _sympy_to_mpl_latex(diff2)
+        except Exception:
+            pass
+    if mode_id == 1:
+        f1_tex = f"{base_name}'({iv}) = {d1_tex}" if d1_tex else f"{base_name}'({iv})"
+        f2_tex = f"{base_name}''({iv}) = {d2_tex}" if d2_tex else f"{base_name}''({iv})"
+        return [
+            (f"1계 도함수 {base_name}'({iv})", f1_tex),
+            (f"2계 도함수 {base_name}''({iv})", f2_tex),
+        ]
+    elif mode_id == 2:
+        integrand = f"\\left| ({f_tex}) - L_t({iv}) \\right|" if f_tex else f"\\left| {f_lbl} - L_t({iv}) \\right|"
+        return [(
+            "접선-곡선 폐영역 넓이 함수 S(t)",
+            f"S(t) = \\int_{{t}}^{{\\alpha(t)}} {integrand}\\, d{iv}"
+        )]
+    elif mode_id == 3:
+        return [
+            ("가로축(x) · 세로축(y) 절편", f"x_{{int}}(t) = t - \\frac{{f(t)}}{{f'(t)}}, \\quad y_{{int}}(t) = f(t) - t f'(t)"),
+            ("축 직각삼각형 넓이 A(t)", r"A(t) = \frac{1}{2} \left| x_{int}(t) \cdot y_{int}(t) \right|"),
+        ]
+    elif mode_id == 4:
+        integrand_tex = f_tex if f_tex else f_lbl
+        return [
+            (f"정적분 변화량 함수 G({iv})", f"G({iv}) = \\int_{{a}}^{{{iv}}} ({integrand_tex})\\, d{iv}"),
+            ("미적분학의 기본정리", f"G'({iv}) = {f_lbl}"),
+        ]
+    elif mode_id == 5:
+        fn_name = f_lbl.split("(")[0] if "(" in f_lbl else "f"
+        center_sym = "a" if iv == "t" else "t"
+        return [
+            (
+                f"{param_n}차 테일러 다항식 P_{param_n}({iv})",
+                f"P_{{{param_n}}}({iv}) = \\sum_{{k=0}}^{{{param_n}}} \\frac{{{fn_name}^{{(k)}}({center_sym})}}{{k!}}({iv} - {center_sym})^k",
+            ),
+            (
+                f"잔여 오차 R_{param_n}({iv})",
+                f"R_{{{param_n}}}({iv}) = \\left| {f_lbl} - P_{{{param_n}}}({iv}) \\right|",
+            ),
+        ]
+    elif mode_id == 6:
+        return [
+            ("라그랑주 평균값 정리 (MVT)", r"\exists c \in (a, t) \text{ s.t. } f'(c) = \frac{f(t) - f(a)}{t - a}"),
+        ]
+    elif mode_id == 7:
+        return [
+            ("호의 길이 s(t) vs 현의 길이", r"s(t) = \int_{a}^{t} \sqrt{1 + (f'(u))^2}\, du, \quad d = \sqrt{(t-a)^2 + (f(t)-f(a))^2}"),
+        ]
+    elif mode_id == 8:
+        if sub_mode == "inverse":
+            inv_tex = (
+                f"(f^{{-1}})'(f({iv})) = \\frac{{1}}{{{d1_tex}}}"
+                if d1_tex else r"(f^{-1})'(f(x)) = \frac{1}{f'(x)}"
+            )
+            dist_tex = (
+                f"d({iv}) = \\sqrt{{2}}\\left|{iv} - ({f_tex})\\right|"
+                if f_tex else f"d({iv}) = \\sqrt{{2}}\\left|{iv} - {f_lbl}\\right|"
+            )
+            return [
+                ("역함수 도함수 공식", inv_tex),
+                ("대칭점 간 거리함수 d(x)", dist_tex),
+            ]
+        elif sub_mode == "curvature":
+            k_tex = (
+                f"\\kappa({iv}) = \\frac{{\\left| {d2_tex} \\right|}}{{\\left(1 + ({d1_tex})^2\\right)^{{3/2}}}}"
+                if (d1_tex and d2_tex)
+                else r"\kappa(x) = \frac{|f''(x)|}{(1 + (f'(x))^2)^{3/2}}"
+            )
+            return [
+                ("곡률 함수 κ(x)", k_tex),
+                ("접촉원 곡률 반경 R(t)", r"R(t) = \frac{1}{\kappa(t)}"),
+            ]
+        else:
+            k_tex = (
+                f"\\kappa({iv}) = \\frac{{\\left| {d2_tex} \\right|}}{{\\left(1 + ({d1_tex})^2\\right)^{{3/2}}}}"
+                if (d1_tex and d2_tex)
+                else r"\kappa(x) = \frac{|f''(x)|}{(1 + (f'(x))^2)^{3/2}}"
+            )
+            return [
+                ("곡률 함수 κ(x)", k_tex),
+                ("대칭점 간 거리함수 d(x)", r"d(x) = \sqrt{2}|x - f(x)|"),
+            ]
+    return [(f"파생함수 수식 ({f_lbl})", f"{f_lbl} = {f_tex or rhs}")]
+
+def _sympy_to_mpl_latex(expr) -> str:
+        s = sp.latex(expr)
+        s = s.replace(r"\left(", "(").replace(r"\right)", ")")
+        s = re.sub(r"\\log\b", r"\\ln", s)
+        s = re.sub(r"\\(ln|sin|cos|tan|sec|csc|cot|exp)\{\(([^{}]+)\)\}", r"\\\1(\2)", s)
+        return s
+
+class PIPFormulaPopup(QWidget):
+    """PIP 클릭 시 파생함수 수식을 WYSIWYG로 나란히 보여주는 드래그 가능 플로팅 카드"""
+
+    def __init__(self, parent, dll_handle=None):
+        super().__init__(parent)
+        self.dll_handle = dll_handle if dll_handle is not None else load_calctech_dll()
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self._dragging = False
+        self._drag_offset = QPointF()
+        
+        root = QVBoxLayout(self)
+        root.setContentsMargins(10, 6, 10, 10)
+        root.setSpacing(6)
+
+        # 상단 타이틀 바 + 닫기 버튼
+        top_bar = QHBoxLayout()
+        top_bar.setContentsMargins(0, 0, 0, 0)
+        self.lbl_title = QLabel("파생함수 WYSIWYG 수식")
+        self.lbl_title.setStyleSheet("color: #e5e7eb; font-weight: bold; font-size: 11px; border: none; background: transparent;")
+        top_bar.addWidget(self.lbl_title)
+        top_bar.addStretch(1)
+
+        self.btn_close = QPushButton("×")
+        self.btn_close.setFixedSize(22, 22)
+        self.btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_close.setStyleSheet(
+            "QPushButton { background: transparent; color: #9ca3af; border: none; font-size: 14px; font-weight: bold; }"
+            "QPushButton:hover { color: #ef4444; background: rgba(239,68,68,0.15); border-radius: 3px; }"
+        )
+        self.btn_close.clicked.connect(self.hide)
+        top_bar.addWidget(self.btn_close)
+        root.addLayout(top_bar)
+
+        # 수식 위젯을 가로로 나란히 배치할 컨테이너
+        self.cards_row = QHBoxLayout()
+        self.cards_row.setSpacing(10)
+        root.addLayout(self.cards_row)
+        self.hide()
+
+    @staticmethod
+    def _measure_latex_box(latex_str: str) -> tuple[int, int]:
+        """LaTeX 문자열의 실제 렌더링 폭·높이를 추정 (C의 strlen + 동적 크기 산출 역할)"""
+        # 1. 분수(\frac{A}{B})는 가로로 나열되지 않고 위아래로 쌓이므로 더 긴 쪽 길이만 취함
+        s = re.sub(
+            r"\\frac\{([^{}]*)\}\{([^{}]*)\}",
+            lambda m: m.group(1) if len(m.group(1)) >= len(m.group(2)) else m.group(2),
+            latex_str,
+        )
+        # 2. 폭을 차지하지 않는 LaTeX 제어어·중괄호 제거 및 공백/기호 치환
+        s = s.replace(r"\quad", "   ").replace(r"\,", " ")
+        s = re.sub(r"\\(left|right|displaystyle|text|mathrm)", "", s)
+        s = re.sub(r"\\[a-zA-Z]+", "M", s)  # \int, \alpha, \sin 등은 1~2글자 폭으로 환산
+        s = re.sub(r"[{}_^]", "", s)
+
+        visual_len = len(s.strip())
+        # 글자당 약 13.5px + 좌우 여백 95px (최소 250px ~ 최대 620px)
+        est_w = max(250, min(620, int(visual_len * 13.5) + 95))
+
+        # 적분(\int)이나 분수(\frac)가 있으면 세로 높이도 여유 있게 확보
+        has_tall_symbol = any(tok in latex_str for tok in (r"\int", r"\frac", r"\sum", r"\prod"))
+        est_h = 165 if has_tall_symbol else 140
+        return est_w, est_h
+
+    def _sanitize_wysiwyg_latex(self, latex_str: str) -> str:
+        if not latex_str:
+            return ""
+        s = latex_str.replace("₩", "\\")
+        s = re.sub(r"\\(left|right|displaystyle|quad|,|;)", " ", s)
+        s = s.replace(r"\alpha", "a").replace(r"\cdot", "*").replace(r"\times", "*")
+        s = re.sub(r"\\text\{([^{}]*)\}", r"\1", s)
+        while re.search(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", s):
+            s = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"((\1)/(\2))", s)
+        s = re.sub(
+            r"\\int_\{([^{}]+)\}\^\{([^{}]+)\}\s*([^{}]+?)\s*\\,?\s*d([a-zA-Z])",
+            r"int_\1^\2(\3)d\4",
+            s,
+        )
+        s = re.sub(r"\\sum_\{([^{}]+)\}\^\{([^{}]+)\}", r"sum_{\1}^{\2}", s)
+        s = re.sub(r"\s+", " ", s).strip()
+        return s
+
+    def show_formulas(self, items: list[tuple[str, str]], anchor_pos: QPointF | None = None):
+        while self.cards_row.count():
+            child = self.cards_row.takeAt(0)
+            if child.widget():
+                child.widget().deleteLater()
+
+        # 부모 캔버스 폭을 넘지 않도록 카드당 최대 허용 폭 계산
+        parent_w = self.parentWidget().width() if self.parentWidget() else 1200
+        spacing = 10
+        side_margin = 24
+        max_per_card = max(250, (parent_w - side_margin - spacing * max(len(items) - 1, 0) - 32) // max(len(items), 1))
+
+        colors = ["#ff9800", "#00acc1"]
+        card_widths = []
+        max_h = 140
+
+        for idx, (sub_title, expr_str) in enumerate(items):
+            est_w, est_h = self._measure_latex_box(expr_str)
+            # 캡션(제목) 길이보다도 좁아지지 않도록 보정
+            title_min_w = len(sub_title) * 11 + 40
+            card_w = min(max_per_card, max(est_w, title_min_w))
+            card_widths.append(card_w)
+            max_h = max(max_h, est_h)
+
+            box = QWidget()
+            v = QVBoxLayout(box)
+            v.setContentsMargins(0, 0, 0, 0)
+            v.setSpacing(3)
+
+            cap = QLabel(sub_title)
+            cap.setStyleSheet(f"color: {colors[idx % len(colors)]}; font-size: 11px; font-weight: bold; border: none; background: transparent;")
+            v.addWidget(cap)
+            safe_expr = self._sanitize_wysiwyg_latex(expr_str)
+
+            editor = FormulaEditorWidget(
+                self.dll_handle,
+                curve_color=colors[idx % len(colors)],
+                default_analysis=False,
+                show_toolbar=False,
+                read_only=True, )
+            editor.setFixedWidth(card_w)
+            editor.set_latex(safe_expr)
+            for attr in ("btn_reset", "btn_vis", "btn_analysis", "btn_result"):
+                if hasattr(editor, attr):
+                    getattr(editor, attr).hide()
+
+            v.addWidget(editor)
+            self.cards_row.addWidget(box)
+
+        total_w = sum(card_widths) + spacing * max(len(items) - 1, 0) + side_margin
+        self.setFixedSize(total_w, max_h)
+
+        if self.parentWidget():
+            pw, ph = self.parentWidget().width(), self.parentWidget().height()
+            if anchor_pos is not None:
+                nx = max(12, min(pw - total_w - 12, int(anchor_pos.x())))
+                ny = max(12, min(ph - max_h - 12, int(anchor_pos.y())))
+            else:
+                nx = max(12, (pw - total_w) // 2)
+                ny = 18
+            self.move(nx, ny)
+
+        self.show()
+        self.raise_()
+        
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self._drag_offset = event.position()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            self.raise_()
+
+    def mouseMoveEvent(self, event):
+        if self._dragging and self.parentWidget():
+            new_pos = self.mapToParent(event.position().toPoint()) - self._drag_offset.toPoint()
+            pw, ph = self.parentWidget().width(), self.parentWidget().height()
+            self.move(max(8, min(pw - self.width() - 8, new_pos.x())), max(8, min(ph - self.height() - 8, new_pos.y())))
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = False
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setBrush(QBrush(QColor(22, 25, 32, 246)))
+        p.setPen(QPen(QColor("#60a5fa"), 1.4))
+        p.drawRoundedRect(QRectF(0.5, 0.5, self.width() - 1, self.height() - 1), 8, 8)
+
+# region PIP 캔버스 기능 모음
 class PIPModeMension:
     """파생함수 1종당 클릭·계산·PIP갱신·메인오버레이를 모두 책임지는 독립 저택"""
     mension_id: int = -1
     label: str = ""
-    needs_n: bool = False      # 하단 차수/스텝(n) 슬라이더 표시 여부
-    auto_1to1: bool = False    # 선택 시 눈금 1:1 등비율 자동 보정 여부
+    needs_n: bool = False
+    needs_a: bool = False
+    auto_1to1: bool = False
 
     def on_canvas_click(self, canvas, dx: float, dy: float) -> bool:
         """True 반환 시 기본 동작(기준점 t 이동 + PIP1 오픈)을 생략"""
@@ -1282,6 +2586,19 @@ class PIPModeMension:
     def render_overlay(self, canvas, painter: QPainter, rect: QRectF, sc: AScale, y_span: float, ctx: dict):
         """메인 캔버스 위 기하 오버레이 렌더링"""
         pass
+
+    def _has_discontinuity_on(self, pkt: dict, a: float, b: float) -> bool:
+        """구간 [a, b] 내부에 수직 점근선(type 0)이나 특이점(Hole, type 6)이 있는지 검사"""
+        lo, hi = sorted((float(a), float(b)))
+        if abs(hi - lo) < 1e-9:
+            return False
+        for asymp in pkt.get("asymptotes", pkt.get("asymptotes_f", [])):
+            if asymp.get("confirmed") and asymp.get("type") == 0 and lo < asymp["value"] < hi:
+                return True
+        for kp in pkt.get("keypoints", pkt.get("keypoints_f", [])):
+            if kp.get("type") == 6 and lo < kp["x"] < hi:
+                return True
+        return False
 
 # [저택 1] 연쇄 도함수 f -> f' -> f''
 class ChainDerivativeMension(PIPModeMension):
@@ -1312,149 +2629,477 @@ class TangentAreaMension(PIPModeMension):
     mension_id = 2
     label = "II. 접선 영역 넓이 S(t)"
 
+    def __init__(self):
+        self.branch_rank = 0       # t에서 가까운 교점 순번 (0: 최인접 교점 α1(t))
+        self._cache_key = None
+        self._cached_grid = None
+
+    def _find_tangent_intersections(self, pkt, t: float) -> list[float]:
+        """접선 L_t(x)와 곡선 f(x)의 또 다른 교점 α(t)들을 벡터 보간으로 추출"""
+        ft = pkt["eval_fn"](t)
+        dft = pkt["eval_df_fn"](t)
+        if not (math.isfinite(ft) and math.isfinite(dft)):
+            return []
+
+        xs, ys = pkt["x"], pkt["y"]
+        diff = ys - (dft * (xs - t) + ft)
+        valid = np.isfinite(diff[:-1]) & np.isfinite(diff[1:]) & (np.abs(diff[1:] - diff[:-1]) < 50.0)
+        cross_idx = np.where(valid & ((diff[:-1] * diff[1:]) <= 0.0))[0]
+
+        roots: list[float] = []
+        for i in cross_idx:
+            d1, d2 = float(diff[i]), float(diff[i + 1])
+            rx = float(xs[i]) if abs(d2 - d1) < 1e-12 else float(xs[i] - d1 * (xs[i + 1] - xs[i]) / (d2 - d1))
+            if abs(rx - t) > 2e-2 and all(abs(rx - r) > 2e-2 for r in roots):
+                roots.append(rx)
+
+        roots.sort(key=lambda r: abs(r - t))
+        return roots
+
     def on_canvas_click(self, canvas, dx: float, dy: float) -> bool:
         if not canvas.pip_active:
             return False
-        ft = canvas.pkt["eval_fn"](canvas.param_t)
-        dft = canvas.pkt["eval_df_fn"](canvas.param_t)
-        if math.isfinite(ft) and math.isfinite(dft):
+
+        curve = canvas._active_curve()
+        rect = canvas._plot_rect()
+        sc = canvas.pkt["scale"]
+        ft = curve["eval_fn"](canvas.param_t)
+        dft = curve["eval_df_fn"](canvas.param_t)
+        if not (math.isfinite(ft) and math.isfinite(dft)):
+            return False
+
+        # 1) 곡선 자체를 가까이(12px 이내) 클릭했으면 기본 동작(기준점 t 이동)으로 양보
+        fy_click = curve["eval_fn"](dx)
+        if math.isfinite(fy_click):
+            p_click = canvas._data_to_screen(dx, dy, rect, sc)
+            p_curve = canvas._data_to_screen(dx, fy_click, rect, sc)
+            if math.hypot(p_click.x() - p_curve.x(), p_click.y() - p_curve.y()) < 12.0:
+                return False
+
+        # 2) 곡선과 접선 사이 폐영역 내부를 클릭했는지 판정 및 교점 분기(branch_rank) 고정
+        roots = self._find_tangent_intersections(curve, canvas.param_t)
+        if math.isfinite(fy_click):
             tan_y = dft * (dx - canvas.param_t) + ft
-            fy = canvas.pkt["eval_fn"](dx)
-            lo_ft, hi_ft = sorted((fy, tan_y))
-            canvas.selected_area_rule = "func_tan" if (lo_ft <= dy <= hi_ft) else "tan_axes"
+            lo_y, hi_y = sorted((fy_click, tan_y))
+            if lo_y <= dy <= hi_y:
+                for rank, alpha in enumerate(roots):
+                    lo_x, hi_x = sorted((canvas.param_t, alpha))
+                    if lo_x <= dx <= hi_x:
+                        canvas.selected_area_rule = "func_tan"
+                        self.branch_rank = rank
+                        self._cache_key = None
+                        canvas._refresh_floating_pips()
+                        canvas.update()
+                        return True
+
+        # 3) 접선과 좌표축이 만드는 직각삼각형 내부 클릭 판정
+        if abs(dft) > 1e-6:
+            x_int = canvas.param_t - ft / dft
+            y_int = ft - canvas.param_t * dft
+            if abs(x_int) > 1e-6 and abs(y_int) > 1e-6:
+                u = dx / x_int
+                v = dy / y_int
+                if u >= 0.0 and v >= 0.0 and (u + v) <= 1.0:
+                    canvas.selected_area_rule = "tan_axes"
+                    self._cache_key = None
+                    canvas._refresh_floating_pips()
+                    canvas.update()
+                    return True
+
+        # 4) 접선과 교점함수 alpha(t) 생성
+        roots = self._find_tangent_intersections(curve, canvas.param_t)
+        if roots:
+            canvas.selected_area_rule = "func_tan"
+            self.branch_rank = (self.branch_rank + 1) % len(roots)
+            self._cache_key = None
             canvas._refresh_floating_pips()
             canvas.update()
             return True
+        
         return False
 
-    def _calc_area(self, pkt, t: float, rule: str) -> float:
+    def _calc_area_and_alpha(self, pkt, t: float, rule: str) -> tuple[float, float]:
         ft, dft = pkt["eval_fn"](t), pkt["eval_df_fn"](t)
         if not (math.isfinite(ft) and math.isfinite(dft)):
-            return float("nan")
+            return float("nan"), float("nan")
+
         if rule == "tan_axes":
             if abs(dft) < 1e-6:
-                return float("nan")
+                return float("nan"), float("nan")
             area = 0.5 * abs((t - ft / dft) * (ft - t * dft))
-            return area if area < 1e4 else float("nan")
+            return (area if area < 1e4 else float("nan")), float("nan")
 
-        xs = pkt["x"]
-        diff = pkt["y"] - (dft * (xs - t) + ft)
-        roots = []
-        for i in range(len(xs) - 1):
-            d1, d2 = float(diff[i]), float(diff[i + 1])
-            if math.isfinite(d1) and math.isfinite(d2) and d1 * d2 <= 0.0 and abs(d1 - d2) < 50.0:
-                rx = 0.5 * (float(xs[i]) + float(xs[i + 1]))
-                if abs(rx - t) > 0.08 and all(abs(rx - r) > 0.05 for r in roots):
-                    roots.append(rx)
-        if not roots:
-            return float("nan")
-        x_other = min(roots, key=lambda r: abs(r - t))
-        lo, hi = sorted((t, x_other))
-        s_xs = np.linspace(lo, hi, 120)
-        s_ys = np.array([abs(pkt["eval_fn"](float(v)) - (dft * (float(v) - t) + ft)) for v in s_xs])
-        if not np.all(np.isfinite(s_ys)):
-            return float("nan")
-        return float(np.trapezoid(s_ys, s_xs) if hasattr(np, "trapezoid") else np.trapz(s_ys, s_xs))
+        roots = self._find_tangent_intersections(pkt, t)
+        if len(roots) <= self.branch_rank:
+            return float("nan"), float("nan")
 
+        alpha = roots[self.branch_rank]
+        lo, hi = sorted((t, alpha))
+        if self._has_discontinuity_on(pkt, lo, hi):
+            return float("nan"), float("nan")
+
+        # C DLL 심프슨 1/3 정적분 결과에서 사다리꼴 넓이 차감
+        l_lo = dft * (lo - t) + ft
+        l_hi = dft * (hi - t) + ft
+        area = abs(float(pkt["integrate_fn"](lo, hi)) - 0.5 * (l_lo + l_hi) * (hi - lo))
+        return (area if area < 1e4 else float("nan")), alpha
+    
     def update_pip(self, canvas, ctx: dict):
+        curve = canvas._active_curve()
         sc, t = ctx["sc"], ctx["t"]
-        t_grid = np.linspace(sc.x_min + 0.15, sc.x_max - 0.15, 70)
-        s_arr = np.array([self._calc_area(canvas.pkt, float(ti), canvas.selected_area_rule) for ti in t_grid])
-        curr_s = self._calc_area(canvas.pkt, t, canvas.selected_area_rule)
-        rule_txt = "곡선-접선" if canvas.selected_area_rule == "func_tan" else "접선-축"
+        rule = canvas.selected_area_rule
+        cache_key = (id(curve), round(sc.x_min, 5), round(sc.x_max, 5), rule, self.branch_rank)
+
+        if self._cache_key != cache_key or self._cached_grid is None:
+            pad = (sc.x_max - sc.x_min) * 0.02
+            t_grid = np.linspace(sc.x_min + pad, sc.x_max - pad, 140)
+            s_arr = np.array([self._calc_area_and_alpha(curve, float(ti), rule)[0] for ti in t_grid])
+            self._cached_grid = (t_grid, s_arr)
+            self._cache_key = cache_key
+        else:
+            t_grid, s_arr = self._cached_grid
+
+        curr_s, curr_alpha = self._calc_area_and_alpha(curve, t, rule)
+        rule_txt = f"곡선-접선 #{self.branch_rank + 1}" if rule == "func_tan" else "접선-좌표축"
         canvas.pip_win1.title = f"PIP: 접선 영역 넓이 S(t) [{rule_txt}]"
         canvas.pip_win1.update_data(
             t_grid, s_arr, t, curr_s,
-            f"Area = {restore_exact_symbol(curr_s)}" if math.isfinite(curr_s) else "영역 없음"
+            f"S({t:.2f}) = {restore_exact_symbol(curr_s)}" if math.isfinite(curr_s) else "닫힌 영역 없음"
         )
 
     def render_overlay(self, canvas, painter, rect, sc, y_span, ctx):
         canvas._draw_common_tangent(painter, rect, sc, y_span, ctx)
-
-# [저택 3] 접선 절편 및 축 직각삼각형 넓이
-class TangentTriangleMension(PIPModeMension):
-    mension_id = 3
-    label = "III. 접선 절편 · 축 삼각형 넓이"
-
-    def update_pip(self, canvas, ctx: dict):
-        x, y, dy, t, idx_t = ctx["x"], ctx["y"], ctx["dy"], ctx["t"], ctx["idx_t"]
-        with np.errstate(divide="ignore", invalid="ignore"):
-            tri_areas = 0.5 * np.abs((x - y / dy) * (y - x * dy))
-            tri_areas[tri_areas > 500.0] = np.nan
-        curr_area = float(tri_areas[idx_t]) if math.isfinite(tri_areas[idx_t]) else float("nan")
-        canvas.pip_win1.title = "PIP: 접선-축 직각삼각형 넓이"
-        canvas.pip_win1.update_data(
-            x, tri_areas, t, curr_area,
-            f"Area = {restore_exact_symbol(curr_area)}" if math.isfinite(curr_area) else "발산/없음"
-        )
-
-    def render_overlay(self, canvas, painter, rect, sc, y_span, ctx):
-        canvas._draw_common_tangent(painter, rect, sc, y_span, ctx)
+        curve = canvas._active_curve()
         t, ft, dft = ctx["t"], ctx["ft"], ctx["dft"]
-        if math.isfinite(ft) and math.isfinite(dft) and abs(dft) > 1e-6:
+        if not (math.isfinite(ft) and math.isfinite(dft)):
+            return
+
+        if canvas.selected_area_rule == "func_tan":
+            _, alpha = self._calc_area_and_alpha(curve, t, "func_tan")
+            if not math.isfinite(alpha):
+                return
+
+            # 1) 곡선과 접선 사이 닫힌 영역 폴리곤 채우기
+            lo, hi = sorted((t, alpha))
+            xs_poly = np.linspace(lo, hi, 140)
+            poly = QPolygonF()
+            for xv in xs_poly:
+                yv = curve["eval_fn"](float(xv))
+                if math.isfinite(yv):
+                    poly.append(canvas._data_to_screen(float(xv), yv, rect, sc))
+            for xv in reversed(xs_poly):
+                ty = dft * (float(xv) - t) + ft
+                poly.append(canvas._data_to_screen(float(xv), ty, rect, sc))
+
+            fill = QColor("#f59e0b")
+            fill.setAlpha(55)
+            painter.setBrush(QBrush(fill))
+            painter.setPen(QPen(QColor("#fbbf24"), 1.5))
+            painter.drawPolygon(poly)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+
+            # 2) 추적된 반대쪽 교점 α(t) 마커 및 좌표 라벨 표시
+            f_alpha = curve["eval_fn"](alpha)
+            if math.isfinite(f_alpha):
+                p_alpha = canvas._data_to_screen(alpha, f_alpha, rect, sc)
+                painter.setPen(QPen(QColor("#06b6d4"), 1.2, Qt.PenStyle.DotLine))
+                painter.drawLine(p_alpha, QPointF(p_alpha.x(), rect.bottom()))
+
+                painter.setBrush(QBrush(QColor("#06b6d4")))
+                painter.setPen(QPen(QColor("#ffffff"), 1.3))
+                painter.drawEllipse(p_alpha, 5.2, 5.2)
+
+                lbl = f"교점 ({restore_exact_symbol(alpha)}, {restore_exact_symbol(f_alpha)})"
+                painter.setPen(QColor("#67e8f9") if canvas.dark_mode else QColor("#0e7490"))
+                painter.setFont(QFont("Malgun Gothic", 8, QFont.Weight.Bold))
+                painter.drawText(QPointF(p_alpha.x() + 8, p_alpha.y() - 8), lbl)
+
+        elif canvas.selected_area_rule == "tan_axes" and abs(dft) > 1e-6:
             p_o = canvas._data_to_screen(0, 0, rect, sc)
             p_x = canvas._data_to_screen(t - ft / dft, 0, rect, sc)
             p_y = canvas._data_to_screen(0, ft - t * dft, rect, sc)
             fill = QColor("#10b981")
-            fill.setAlpha(45)
+            fill.setAlpha(50)
             painter.setBrush(QBrush(fill))
-            painter.setPen(QPen(QColor("#10b981"), 1.3))
+            painter.setPen(QPen(QColor("#10b981"), 1.4))
             painter.drawPolygon(QPolygonF([p_o, p_x, p_y]))
             painter.setBrush(Qt.BrushStyle.NoBrush)
+
+# [저택 3] 접선 절편 및 축 직각삼각형 넓이 (가로축·세로축 절편 클릭 반응 지원)
+class TangentTriangleMension(PIPModeMension):
+    mension_id = 3
+    label = "III. 접선 절편 · 축 삼각형 넓이"
+
+    def __init__(self):
+        self.focus_target = "area"  # "area" | "x_int" | "y_int"
+
+    def _get_intercepts(self, pkt, t: float):
+        ft = pkt["eval_fn"](t)
+        dft = pkt["eval_df_fn"](t)
+        if not (math.isfinite(ft) and math.isfinite(dft)) or abs(dft) < 1e-6:
+            return float("nan"), float("nan"), float("nan")
+        x_int = t - ft / dft
+        y_int = ft - t * dft
+        area = 0.5 * abs(x_int * y_int)
+        return x_int, y_int, (area if area < 1e4 else float("nan"))
+
+    def on_canvas_click(self, canvas, dx: float, dy: float) -> bool:
+        if not canvas.pip_active:
+            return False
+
+        curve = canvas._active_curve()
+        rect = canvas._plot_rect()
+        sc = canvas.pkt["scale"]
+
+        # 1) 곡선 자체를 가까이(12px 이내) 클릭한 경우 기본 동작(접점 t 이동)으로 양보
+        fy_click = curve["eval_fn"](dx)
+        if math.isfinite(fy_click):
+            p_click = canvas._data_to_screen(dx, dy, rect, sc)
+            p_curve = canvas._data_to_screen(dx, fy_click, rect, sc)
+            if math.hypot(p_click.x() - p_curve.x(), p_click.y() - p_curve.y()) < 12.0:
+                return False
+
+        x_int, y_int, _ = self._get_intercepts(curve, canvas.param_t)
+        if not (math.isfinite(x_int) and math.isfinite(y_int)):
+            return False
+
+        p_click = canvas._data_to_screen(dx, dy, rect, sc)
+
+        # 2) 가로축 절편 (x_int, 0) 근처(15px 이내) 클릭 -> x절편 추적 모드
+        p_x = canvas._data_to_screen(x_int, 0.0, rect, sc)
+        if math.hypot(p_click.x() - p_x.x(), p_click.y() - p_x.y()) <= 15.0:
+            self.focus_target = "x_int"
+            canvas._refresh_floating_pips()
+            canvas.update()
+            return True
+
+        # 3) 세로축 절편 (0, y_int) 근처(15px 이내) 클릭 -> y절편 추적 모드
+        p_y = canvas._data_to_screen(0.0, y_int, rect, sc)
+        if math.hypot(p_click.x() - p_y.x(), p_click.y() - p_y.y()) <= 15.0:
+            self.focus_target = "y_int"
+            canvas._refresh_floating_pips()
+            canvas.update()
+            return True
+
+        # 4) 접선과 두 축이 만드는 직각삼각형 내부 클릭 -> 삼각형 넓이 모드
+        if abs(x_int) > 1e-6 and abs(y_int) > 1e-6:
+            u = dx / x_int
+            v = dy / y_int
+            if u >= 0.0 and v >= 0.0 and (u + v) <= 1.0:
+                self.focus_target = "area"
+                canvas._refresh_floating_pips()
+                canvas.update()
+                return True
+
+        return False
+
+    def on_pip1_click(self, canvas):
+        canvas.pip_cascade_2nd = True
+        p1 = canvas.pip_win1.pos()
+        canvas.pip_win2.move(max(12, p1.x() - canvas.pip_win2.width() - 12), p1.y())
+        canvas.pip_win2.show()
+        canvas.pip_win2.raise_()
+        canvas._refresh_floating_pips()
+
+    def update_pip(self, canvas, ctx: dict):
+        x, y, dy, t, idx_t = ctx["x"], ctx["y"], ctx["dy"], ctx["t"], ctx["idx_t"]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            x_ints = x - y / dy
+            y_ints = y - x * dy
+            tri_areas = 0.5 * np.abs(x_ints * y_ints)
+            x_ints[np.abs(x_ints) > 200.0] = np.nan
+            y_ints[np.abs(y_ints) > 200.0] = np.nan
+            tri_areas[tri_areas > 500.0] = np.nan
+
+        if self.focus_target == "x_int":
+            val = float(x_ints[idx_t]) if math.isfinite(x_ints[idx_t]) else float("nan")
+            canvas.pip_win1.title = "PIP 1: 가로축 절편 x_int(t) (클릭 시 절편 비교)"
+            canvas.pip_win1.update_data(x, x_ints, t, val, f"x절편 = {restore_exact_symbol(val)}" if math.isfinite(val) else "없음")
+        elif self.focus_target == "y_int":
+            val = float(y_ints[idx_t]) if math.isfinite(y_ints[idx_t]) else float("nan")
+            canvas.pip_win1.title = "PIP 1: 세로축 절편 y_int(t) (클릭 시 절편 비교)"
+            canvas.pip_win1.update_data(x, y_ints, t, val, f"y절편 = {restore_exact_symbol(val)}" if math.isfinite(val) else "없음")
+        else:
+            val = float(tri_areas[idx_t]) if math.isfinite(tri_areas[idx_t]) else float("nan")
+            canvas.pip_win1.title = "PIP 1: 축 삼각형 넓이 A(t) (클릭 시 절편 비교)"
+            canvas.pip_win1.update_data(x, tri_areas, t, val, f"Area = {restore_exact_symbol(val)}" if math.isfinite(val) else "발산/없음")
+
+        if canvas.pip_cascade_2nd and canvas.pip_win2.isVisible():
+            vx = float(x_ints[idx_t]) if math.isfinite(x_ints[idx_t]) else float("nan")
+            vy = float(y_ints[idx_t]) if math.isfinite(y_ints[idx_t]) else float("nan")
+            canvas.pip_win2.title = "PIP 2: x절편(회색) vs y절편(보라)"
+            canvas.pip_win2.update_data(
+                x, x_ints, t, vx,
+                f"x={restore_exact_symbol(vx)}, y={restore_exact_symbol(vy)}" if (math.isfinite(vx) and math.isfinite(vy)) else "발산",
+                ys2=y_ints
+            )
+
+    def render_overlay(self, canvas, painter, rect, sc, y_span, ctx):
+        canvas._draw_common_tangent(painter, rect, sc, y_span, ctx)
+        curve = canvas._active_curve()
+        x_int, y_int, _ = self._get_intercepts(curve, ctx["t"])
+        if not (math.isfinite(x_int) and math.isfinite(y_int)):
+            return
+
+        p_o = canvas._data_to_screen(0, 0, rect, sc)
+        p_x = canvas._data_to_screen(x_int, 0, rect, sc)
+        p_y = canvas._data_to_screen(0, y_int, rect, sc)
+
+        # 1) 직각삼각형 음영
+        fill = QColor("#10b981")
+        fill.setAlpha(55 if self.focus_target == "area" else 30)
+        painter.setBrush(QBrush(fill))
+        painter.setPen(QPen(QColor("#10b981"), 1.4))
+        painter.drawPolygon(QPolygonF([p_o, p_x, p_y]))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        # 2) 가로축(x절편) · 세로축(y절편) 인터랙티브 마커 및 라벨
+        painter.setFont(QFont("Malgun Gothic", 8, QFont.Weight.Bold))
+        for tag, pt, val, is_focused, col_hex in (
+            ("x절편", p_x, x_int, self.focus_target == "x_int", "#38bdf8"),
+            ("y절편", p_y, y_int, self.focus_target == "y_int", "#c084fc"),
+        ):
+            if rect.contains(pt):
+                r = 6.2 if is_focused else 4.8
+                painter.setBrush(QBrush(QColor(col_hex)))
+                painter.setPen(QPen(QColor("#ffffff"), 1.4 if is_focused else 1.0))
+                painter.drawEllipse(pt, r, r)
+                painter.setPen(QColor(col_hex))
+                lbl = f"{tag}: {restore_exact_symbol(val)}"
+                off = QPointF(6, -8) if tag == "y절편" else QPointF(-20, 16)
+                painter.drawText(pt + off, lbl)
 
 # [저택 4] 정적분 변화량 G(x) = ∫_a^x f(u) du
 class IntegralVariationMension(PIPModeMension):
     mension_id = 4
     label = "IV. 정적분 변화량 G(x)"
+    needs_a = True
+
+    def __init__(self):
+        self._cache_key = None
+        self._cached_g = None
+
+    def _clamp_to_valid_domain(self, canvas, a_val: float) -> float:
+        curve = canvas._active_curve()
+        x_arr = curve.get("x")
+        y_arr = curve.get("y")
+        if x_arr is None or y_arr is None:
+            return a_val
+        valid_xs = x_arr[np.isfinite(y_arr)]
+        if len(valid_xs) == 0:
+            return a_val
+        dom_lo, dom_hi = float(valid_xs[0]), float(valid_xs[-1])
+        clamped = float(np.clip(a_val, dom_lo, dom_hi))
+        if abs(clamped - a_val) > 1e-6:
+            canvas.int_a = clamped
+            canvas.spin_a.blockSignals(True)
+            canvas.spin_a.setValue(clamped)
+            canvas.spin_a.blockSignals(False)
+        return clamped
 
     def update_pip(self, canvas, ctx: dict):
-        x, y, sc, t, idx_t = ctx["x"], ctx["y"], ctx["sc"], ctx["t"], ctx["idx_t"]
-        a_ref = canvas.int_a
-        idx_a = int(np.clip(round((a_ref - sc.x_min) / max(sc.x_max - sc.x_min, 1e-9) * (len(x) - 1)), 0, len(x) - 1))
-        int_arr = canvas.pkt.get("int_y")
-        if int_arr is not None and len(int_arr) == len(x):
-            g_arr = int_arr - float(int_arr[idx_a])
+        curve = canvas._active_curve()
+        x, y, sc, t = ctx["x"], ctx["y"], ctx["sc"], ctx["t"]
+        a_ref = self._clamp_to_valid_domain(canvas, canvas.int_a)
+
+        if self._has_discontinuity_on(curve, a_ref, t):
+            canvas.pip_win1.title = f"PIP: 정적분 변화량 ∫_({restore_exact_symbol(a_ref)})^x f(u)du"
+            canvas.pip_win1.update_data(x, np.full_like(x, np.nan), t, float("nan"), "구간 내 불연속점 존재")
+            return
+
+        valid_mask = np.isfinite(y)
+        dom_lo = float(x[valid_mask][0]) if np.any(valid_mask) else sc.x_min
+        dom_hi = float(x[valid_mask][-1]) if np.any(valid_mask) else sc.x_max
+
+        cache_key = (id(curve), round(dom_lo, 5), round(dom_hi, 5), round(a_ref, 5))
+        if self._cache_key != cache_key or self._cached_g is None:
+            g_grid = np.linspace(dom_lo, dom_hi, 180)
+            g_vals = []
+            for xi in g_grid:
+                if self._has_discontinuity_on(curve, a_ref, float(xi)):
+                    g_vals.append(float("nan"))
+                else:
+                    g_vals.append(float(curve["integrate_fn"](a_ref, float(xi))))
+            self._cached_g = (g_grid, np.array(g_vals, dtype=float))
+            self._cache_key = cache_key
         else:
-            cum = np.cumsum(np.nan_to_num(y, nan=0.0)) * (x[1] - x[0])
-            g_arr = cum - float(cum[idx_a])
-        curr_g = float(g_arr[idx_t]) if math.isfinite(g_arr[idx_t]) else float("nan")
-        canvas.pip_win1.title = f"PIP: 정적분 변화량 ∫_({a_ref:.2f})^x f(u)du"
+            g_grid, g_vals = self._cached_g
+
+        t_clamped = float(np.clip(t, dom_lo, dom_hi))
+        curr_g = float(curve["integrate_fn"](a_ref, t_clamped))
+        canvas.pip_win1.title = f"PIP: 정적분 변화량 ∫_({restore_exact_symbol(a_ref)})^x f(u)du"
         canvas.pip_win1.update_data(
-            x, g_arr, t, curr_g,
-            f"G({t:.2f}) = {restore_exact_symbol(curr_g)}" if math.isfinite(curr_g) else "NaN"
+            g_grid, g_vals, t_clamped, curr_g,
+            f"G({t_clamped:.2f}) = {restore_exact_symbol(curr_g)}" if math.isfinite(curr_g) else "NaN"
         )
 
     def render_overlay(self, canvas, painter, rect, sc, y_span, ctx):
-        pa = canvas._data_to_screen(canvas.int_a, 0, rect, sc)
-        pt = canvas._data_to_screen(ctx["t"], 0, rect, sc)
-        painter.setPen(QPen(QColor("#22c55e"), 1.5, Qt.PenStyle.DashDotLine))
+        curve = canvas._active_curve()
+        a_ref = self._clamp_to_valid_domain(canvas, canvas.int_a)
+        t = ctx["t"]
+        if self._has_discontinuity_on(curve, a_ref, t):
+            return
+
+        pa = canvas._data_to_screen(a_ref, 0, rect, sc)
+        pt = canvas._data_to_screen(t, 0, rect, sc)
+
+        if abs(t - a_ref) > 1e-4:
+            lo, hi = sorted((a_ref, t))
+            xs_s = np.linspace(lo, hi, 160)
+            poly = QPolygonF([canvas._data_to_screen(lo, 0.0, rect, sc)])
+            for xv in xs_s:
+                yv = curve["eval_fn"](float(xv))
+                if math.isfinite(yv):
+                    poly.append(canvas._data_to_screen(float(xv), yv, rect, sc))
+            poly.append(canvas._data_to_screen(hi, 0.0, rect, sc))
+
+            g_val = float(curve["integrate_fn"](a_ref, t))
+            if math.isfinite(g_val):
+                fill = QColor("#22c55e") if g_val >= 0 else QColor("#f97316")
+                fill.setAlpha(55)
+                painter.setBrush(QBrush(fill))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawPolygon(poly)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        painter.setPen(QPen(QColor("#22c55e"), 1.6, Qt.PenStyle.DashDotLine))
         painter.drawLine(QPointF(pa.x(), rect.top()), QPointF(pa.x(), rect.bottom()))
+        painter.setPen(QPen(QColor("#38bdf8"), 1.6, Qt.PenStyle.DashLine))
         painter.drawLine(QPointF(pt.x(), rect.top()), QPointF(pt.x(), rect.bottom()))
 
+        painter.setFont(QFont("Malgun Gothic", 8, QFont.Weight.Bold))
+        painter.setPen(QColor("#22c55e"))
+        painter.drawText(QPointF(pa.x() + 5, rect.top() + 18), f"하한 a = {restore_exact_symbol(a_ref)}")
+        painter.setPen(QColor("#38bdf8"))
+        painter.drawText(QPointF(pt.x() + 5, rect.top() + 34), f"상한 x = {t:.2f}")
+    
 # [저택 5] 테일러 급수 근사 P_n(x) & 잔여 오차 |R_n(x)|
 class TaylorSeriesMension(PIPModeMension):
     mension_id = 5
     label = "V. 테일러 급수 근사 P_n(x)"
     needs_n = True
 
-    def _eval_taylor(self, pkt, x_arr, a: float, degree: int):
+    def _get_taylor_coeffs(self, pkt, a: float, degree: int, sc=None) -> list[float]:
         ft = pkt["eval_fn"](a)
         if not math.isfinite(ft):
-            return np.full_like(x_arr, np.nan)
-        h = max((pkt["scale"].x_max - pkt["scale"].x_min) / 160.0, 2e-2)
+            return []
+        scale = sc if sc is not None else pkt["scale"]
+        h = max((scale.x_max - scale.x_min) / 160.0, 2e-2)
         coeffs = [ft]
         for k in range(1, min(degree, 8) + 1):
-            dk = 0.0
-            ok = True
-            for j in range(k + 1):
-                vj = pkt["eval_fn"](a + (k / 2.0 - j) * h)
-                if not math.isfinite(vj):
-                    ok = False
-                    break
-                dk += (-1.0 if j % 2 else 1.0) * math.comb(k, j) * vj
-            if not ok:
+            dk = sum(
+                (-1.0 if j % 2 else 1.0) * math.comb(k, j) * pkt["eval_fn"](a + (k / 2.0 - j) * h)
+                for j in range(k + 1)
+            )
+            if not math.isfinite(dk):
                 break
             coeffs.append((dk / (h ** k)) / math.factorial(k))
+        return coeffs
+
+    def _eval_taylor(self, pkt, x_arr, a: float, degree: int, sc=None):
+        coeffs = self._get_taylor_coeffs(pkt, a, degree, sc=sc)
+        if not coeffs:
+            return np.full_like(x_arr, np.nan)
         dx = x_arr - a
         out = np.zeros_like(x_arr)
         for ck in reversed(coeffs):
@@ -1462,37 +3107,66 @@ class TaylorSeriesMension(PIPModeMension):
         return out
 
     def update_pip(self, canvas, ctx: dict):
-        x, y, t = ctx["x"], ctx["y"], ctx["t"]
-        err_arr = np.abs(y - self._eval_taylor(canvas.pkt, x, t, canvas.param_n))
+        curve = canvas._active_curve()
+        x, y, t, sc = ctx["x"], ctx["y"], ctx["t"], ctx["sc"]
+        err_arr = np.abs(y - self._eval_taylor(curve, x, t, canvas.param_n, sc=sc))
         err_arr[err_arr > 500.0] = np.nan
-        canvas.pip_win1.title = f"PIP: 테일러 잔여 오차 |R_{canvas.param_n}(x)|"
         canvas.pip_win1.update_data(x, err_arr, t, 0.0, f"중심 a={t:.2f}, 차수 n={canvas.param_n}")
 
     def render_overlay(self, canvas, painter, rect, sc, y_span, ctx):
         canvas._draw_common_tangent(painter, rect, sc, y_span, ctx)
-        taylor_y = self._eval_taylor(canvas.pkt, ctx["x"], ctx["t"], canvas.param_n)
+        curve = canvas._active_curve()
+        taylor_y = self._eval_taylor(curve, ctx["x"], ctx["t"], canvas.param_n, sc=sc)
         canvas._draw_curve(painter, ctx["x"], taylor_y, rect, sc, y_span, "#06b6d4", 2.0, Qt.PenStyle.DashLine)
-
+        
 # [저택 6] 라그랑주 평균값 정리 (MVT)
-class MeanValueTheoremMension(PIPModeMension):
+class MVTMension(PIPModeMension):
     mension_id = 6
     label = "VI. 라그랑주 평균값 정리 (MVT)"
+    needs_a = True
 
+    def _find_all_mvt_c(self, x_arr, dy_arr, a: float, t: float, slope: float) -> list[float]:
+        lo, hi = (a, t) if a < t else (t, a)
+        mask = (x_arr > lo) & (x_arr < hi)
+        sub_x = x_arr[mask]
+        sub_dy = dy_arr[mask]
+        if len(sub_x) < 2:
+            return []
+
+        diff = sub_dy - slope
+        c_list = []
+        for i in range(len(diff) - 1):
+            d0, d1 = diff[i], diff[i + 1]
+            if not (math.isfinite(d0) and math.isfinite(d1)):
+                continue
+            if d0 == 0.0:
+                c_list.append(float(sub_x[i]))
+            elif d0 * d1 < 0.0:
+                # 선형 보간으로 정확한 교점 c 계산
+                ratio = abs(d0) / (abs(d0) + abs(d1))
+                c_list.append(float(sub_x[i] + ratio * (sub_x[i + 1] - sub_x[i])))
+        return c_list
+    
     def update_pip(self, canvas, ctx: dict):
-        x, dy, sc, t, ft = ctx["x"], ctx["dy"], ctx["sc"], ctx["t"], ctx["ft"]
-        a_mvt = canvas.int_a if abs(t - canvas.int_a) > 0.15 else sc.x_min + 0.5
-        fa = canvas.pkt["eval_fn"](a_mvt)
+        curve = canvas._active_curve()
+        if self._has_discontinuity_on(curve, canvas.int_a, ctx["t"]):
+            canvas.pip_win1.update_data(ctx["x"], np.full_like(ctx["x"], np.nan), ctx["t"], float("nan"), "구간 내 불연속점 존재")
+            return
+
+        x, dy, t, ft = ctx["x"], ctx["dy"], ctx["t"], ctx["ft"]
+        a_mvt = canvas.int_a
+        fa = curve["eval_fn"](a_mvt)
         if not (math.isfinite(fa) and math.isfinite(ft) and abs(t - a_mvt) > 1e-6):
+            canvas.pip_win1.title = "PIP: 평균값 정리 f'(c) = 평균변화율"
+            canvas.pip_win1.update_data(x, dy, t, float("nan"), "a ≠ t 구간 필요")
             return
         m_sec = (ft - fa) / (t - a_mvt)
         lo_m, hi_m = sorted((a_mvt, t))
         mask = (x >= lo_m) & (x <= hi_m) & np.isfinite(dy)
         c_val = float("nan")
         if np.any(mask):
-            sub_x, sub_dy = x[mask], dy[mask]
-            bi = int(np.argmin(np.abs(sub_dy - m_sec)))
-            if abs(sub_dy[bi] - m_sec) < 0.25:
-                c_val = float(sub_x[bi])
+            c_list = self._find_all_mvt_c(x, dy, a_mvt, t, m_sec)
+            c_val = c_list[-1] if c_list else float("nan")  # 항상 오른쪽(t 쪽) 첫 교점으로 고정
         canvas.pip_win1.title = "PIP: 평균값 정리 f'(c) = 평균변화율"
         canvas.pip_win1.update_data(
             x, dy, c_val if math.isfinite(c_val) else t, m_sec,
@@ -1501,64 +3175,62 @@ class MeanValueTheoremMension(PIPModeMension):
         )
 
     def render_overlay(self, canvas, painter, rect, sc, y_span, ctx):
-        t, ft = ctx["t"], ctx["ft"]
-        a_mvt = canvas.int_a if abs(t - canvas.int_a) > 0.15 else sc.x_min + 0.5
-        fa = canvas.pkt["eval_fn"](a_mvt)
-        if math.isfinite(fa) and math.isfinite(ft) and abs(t - a_mvt) > 1e-6:
-            m_sec = (ft - fa) / (t - a_mvt)
-            canvas._draw_curve(painter, ctx["x"], m_sec * (ctx["x"] - a_mvt) + fa, rect, sc, y_span, "#a855f7", 1.7, Qt.PenStyle.DashDotLine)
-
-# [저택 7] 뉴턴-랩슨법 근 수렴 궤적
-class NewtonRaphsonMension(PIPModeMension):
-    mension_id = 7
-    label = "VII. 뉴턴-랩슨 교점(근) 수렴 궤적"
-    needs_n = True
-
-    def _trace_steps(self, pkt, x0: float, max_iter: int = 10):
-        xk = x0
-        ks, xs_h, ys_h = [0.0], [x0], [pkt["eval_fn"](x0)]
-        for k in range(1, max_iter + 1):
-            fx, dfx = pkt["eval_fn"](xk), pkt["eval_df_fn"](xk)
-            if not (math.isfinite(fx) and math.isfinite(dfx)) or abs(dfx) < 1e-8:
-                break
-            nx = xk - fx / dfx
-            if not math.isfinite(nx) or abs(nx) > 1e5:
-                break
-            ks.append(float(k))
-            xs_h.append(nx)
-            ys_h.append(pkt["eval_fn"](nx))
-            xk = nx
-            if abs(fx) < 1e-9:
-                break
-        return np.array(ks), np.array(xs_h), np.array(ys_h)
-
-    def update_pip(self, canvas, ctx: dict):
+        curve = canvas._active_curve()
+        a = canvas.int_a
         t = ctx["t"]
-        ks, xs_nr, _ = self._trace_steps(canvas.pkt, t, max_iter=max(canvas.param_n + 4, 6))
-        kc = min(canvas.param_n, len(ks) - 1)
-        canvas.pip_win1.title = f"PIP: 뉴턴-랩슨 수렴 궤적 (x0={t:.2f})"
-        canvas.pip_win1.update_data(
-            ks, xs_nr, float(kc), float(xs_nr[kc]),
-            f"x_{kc} = {xs_nr[kc]:.5f}", discrete_steps=True
-        )
+        if self._has_discontinuity_on(curve, a, t):
+            return
+        eval_fn = curve["eval_fn"]
+        fa, ft = eval_fn(a), eval_fn(t)
+        if not (math.isfinite(fa) and math.isfinite(ft)) or abs(t - a) < 1e-6:
+            return
 
-    def render_overlay(self, canvas, painter, rect, sc, y_span, ctx):
-        canvas._draw_common_tangent(painter, rect, sc, y_span, ctx)
-        _, xs_nr, ys_nr = self._trace_steps(canvas.pkt, ctx["t"], max_iter=max(canvas.param_n + 4, 6))
-        painter.setPen(QPen(QColor("#f59e0b"), 1.4, Qt.PenStyle.DotLine))
-        for i in range(len(xs_nr) - 1):
-            p1 = canvas._data_to_screen(xs_nr[i], ys_nr[i], rect, sc)
-            p2 = canvas._data_to_screen(xs_nr[i + 1], 0.0, rect, sc)
-            p3 = canvas._data_to_screen(xs_nr[i + 1], ys_nr[i + 1], rect, sc)
-            painter.drawLine(p1, p2)
-            painter.drawLine(p2, p3)
+        slope = (ft - fa) / (t - a)
+        x_arr = ctx["x"]
+        x_span = max(sc.x_max - sc.x_min, 1e-12)
+        y_div = max(y_span, 1e-12)
 
-# [저택 8] 곡선 길이 s(x) vs 현(직선 거리)
+        def _to_px(px, py):
+            return (
+                rect.left() + (px - sc.x_min) / x_span * rect.width(),
+                rect.bottom() - (py - sc.y_min) / y_div * rect.height(),
+            )
+
+        # 1. 양 끝점 (a, f(a)), (t, f(t))를 잇는 보라색 할선
+        secant_y = fa + slope * (x_arr - a)
+        canvas._draw_curve(painter, x_arr, secant_y, rect, sc, y_span, "#a855f7", 2.0, Qt.PenStyle.DashDotLine)
+
+        # 2. 구간 (a, t) 내 f'(c) == slope 를 만족하는 모든 c에 평행 접선 그리기
+        c_list = self._find_all_mvt_c(x_arr, ctx["dy"], a, t, slope)
+        for c_val in c_list:
+            fc = eval_fn(c_val)
+            if not math.isfinite(fc):
+                continue
+            tangent_y = fc + slope * (x_arr - c_val)
+            canvas._draw_curve(painter, x_arr, tangent_y, rect, sc, y_span, "#10b981", 1.8, Qt.PenStyle.DashLine)
+            sx, sy = _to_px(c_val, fc)
+            painter.setBrush(QColor("#10b981"))
+            painter.setPen(QPen(QColor("#ffffff"), 1.5))
+            painter.drawEllipse(QPointF(sx, sy), 5.0, 5.0)
+
+        # 3. 양 끝점 마커 (a, t 모두 드래그 가능하도록 보라색 점 표시)
+        for px, py in [(a, fa), (t, ft)]:
+            sx, sy = _to_px(px, py)
+            painter.setBrush(QColor("#a855f7"))
+            painter.setPen(QPen(QColor("#ffffff"), 1.5))
+            painter.drawEllipse(QPointF(sx, sy), 5.5, 5.5)
+                            
+# [저택 7] 곡선 길이 s(x) vs 현(직선 거리)
 class ArcLengthMension(PIPModeMension):
-    mension_id = 8
+    mension_id = 7
     label = "VIII. 곡선 길이 s(x) vs 현"
+    needs_a = True
 
     def update_pip(self, canvas, ctx: dict):
+        curve = canvas._active_curve()
+        if self._has_discontinuity_on(curve, canvas.int_a, ctx["t"]):
+            canvas.pip_win1.update_data(ctx["x"], np.full_like(ctx["x"], np.nan), ctx["t"], float("nan"), "구간 내 불연속점 존재")
+            return
         x, y, dy, sc, t, idx_t = ctx["x"], ctx["y"], ctx["dy"], ctx["sc"], ctx["t"], ctx["idx_t"]
         a_ref = canvas.int_a
         idx_a = int(np.clip(round((a_ref - sc.x_min) / max(sc.x_max - sc.x_min, 1e-9) * (len(x) - 1)), 0, len(x) - 1))
@@ -1576,117 +3248,304 @@ class ArcLengthMension(PIPModeMension):
         )
 
     def render_overlay(self, canvas, painter, rect, sc, y_span, ctx):
-        a_ref = canvas.int_a
-        fa = canvas.pkt["eval_fn"](a_ref)
+        curve = canvas._active_curve()
+        if self._has_discontinuity_on(curve, canvas.int_a, ctx["t"]):
+            return
+
+        draw_a = canvas.int_a
+        fa = curve["eval_fn"](draw_a)
+        if not math.isfinite(fa):
+            valid_xs = ctx["x"][np.isfinite(ctx["y"])]
+            if len(valid_xs) > 0:
+                draw_a = float(valid_xs[0])
+                fa = curve["eval_fn"](draw_a)
+
+        draw_t = ctx["t"]
         ft = ctx["ft"]
         if math.isfinite(fa) and math.isfinite(ft):
-            pa = canvas._data_to_screen(a_ref, fa, rect, sc)
-            pt = canvas._data_to_screen(ctx["t"], ft, rect, sc)
-            painter.setPen(QPen(QColor("#a855f7"), 1.8, Qt.PenStyle.DashLine))
-            painter.drawLine(pa, pt)
-            painter.setBrush(QBrush(QColor("#a855f7")))
-            painter.drawEllipse(pa, 4.5, 4.5)
+            pa = canvas._data_to_screen(draw_a, fa, rect, sc)
+            pt = canvas._data_to_screen(draw_t, ft, rect, sc)
 
-# [저택 9] 역함수 y=x 대칭 투영 & 곡률·접촉원
+            painter.setPen(QPen(QColor("#A855F7"), 2.0, Qt.PenStyle.DashLine))
+            painter.drawLine(pa, pt)
+
+            painter.setPen(QPen(QColor("#FFFFFF"), 1.5))
+            painter.setBrush(QColor("#9333EA"))
+            painter.drawEllipse(pa, 5.5, 5.5)
+
+            painter.setPen(QPen(QColor("#FFFFFF"), 1.5))
+            painter.setBrush(QColor("#C084FC"))
+            canvas._draw_star_marker(painter, pt.x(), pt.y())
+
+# [저택 8] 역함수 y=x 대칭 투영 & 곡률·접촉원
 class InverseCurvatureMension(PIPModeMension):
-    mension_id = 9
+    mension_id = 8
     label = "IX. 역함수 투영 & 곡률 · 접촉원"
     auto_1to1 = True
 
-    def update_pip(self, canvas, ctx: dict):
-        x, dy, d2y, t, dft, d2ft = ctx["x"], ctx["dy"], ctx["d2y"], ctx["t"], ctx["dft"], ctx["d2ft"]
-        kappa_arr = np.abs(d2y) / ((1.0 + dy ** 2) ** 1.5)
-        kt = abs(d2ft) / ((1.0 + dft ** 2) ** 1.5) if (math.isfinite(dft) and math.isfinite(d2ft)) else float("nan")
-        r_str = f"R={1.0/kt:.2f}" if (math.isfinite(kt) and kt > 1e-4) else "R=∞"
-        canvas.pip_win1.title = "PIP: 곡률 κ(x) & 접촉원 반경"
-        canvas.pip_win1.update_data(x, kappa_arr, t, kt, f"κ={kt:.3f}, {r_str}" if math.isfinite(kt) else "NaN")
+    def _check_inverse_eligibility(self, pkt, sc=None):
+        """
+        구간 [x_min, x_max]에서 함수가 1:1 대응(단조)인지 판정하고,
+        비1:1인 경우 극값(부호 반전 지점) 기준으로 단조 분기 구간 리스트를 반환합니다.
+        반환: (is_1to1: bool, conflict_y: float | None, branches: list[tuple[float, float]])
+        """
+        sc = sc if sc is not None else pkt.get("scale")
+        x_arr = pkt.get("x")
+        if sc is not None:
+            x_min, x_max = sc.x_min, sc.x_max
+        elif x_arr is not None and len(x_arr) >= 2:
+            x_min, x_max = float(x_arr[0]), float(x_arr[-1])
+        else:
+            x_min, x_max = -5.0, 5.0
+        xs = np.linspace(x_min, x_max, 400)
+        ys = np.array([pkt["eval_fn"](float(x)) for x in xs], dtype=float)
 
+        valid = np.isfinite(ys)
+        if np.sum(valid) < 4:
+            return True, None, [(x_min, x_max)]
+
+        vx = xs[valid]
+        vy = ys[valid]
+        dy = np.diff(vy)
+
+        # 미세 노이즈(1e-9 이하) 제거 후 기울기 부호 추출
+        signs = np.sign(dy)
+        nonzero_idx = np.where(np.abs(dy) > 1e-9)[0]
+        if len(nonzero_idx) == 0:
+            # 상수함수: 역함수 불가
+            return False, float(vy[0]), []
+
+        # 부호가 바뀌는 지점(극값) 탐색
+        turning_xs = []
+        prev_s = signs[nonzero_idx[0]]
+        for idx in nonzero_idx[1:]:
+            s = signs[idx]
+            if s != prev_s:
+                turning_xs.append(float(vx[idx]))
+                prev_s = s
+
+        if not turning_xs:
+            return True, None, [(x_min, x_max)]
+
+        # 극값 기준으로 단조 분기 구간 분할
+        bounds = [x_min] + turning_xs + [x_max]
+        branches = [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1) if bounds[i + 1] - bounds[i] > 1e-6]
+        conflict_y = float(pkt["eval_fn"](turning_xs[0]))
+        return False, conflict_y, branches
+    
+    def _draw_inverse_branch(self, canvas, painter: QPainter, rect: QRectF, sc: AScale, xs, ys):
+        """역함수 (y, x) 투영 전용 드로어: x축(원함수 y값) 급변·점근선 횡단 시 펜 분리"""
+        x_span = max(abs(sc.x_max - sc.x_min), 1.0)
+        y_span = max(abs(sc.y_max - sc.y_min), 1.0)
+        limit_x = max(abs(sc.x_min), abs(sc.x_max)) * 12.0
+        limit_y = max(abs(sc.y_min), abs(sc.y_max)) * 12.0
+
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor("#14b8a6"), 2.0, Qt.PenStyle.SolidLine))
+        path = QPainterPath()
+        pen_down = False
+        prev_ix, prev_iy = None, None
+
+        for orig_x, orig_y in zip(xs, ys):
+            ix, iy = float(orig_y), float(orig_x)  # y=x 대칭: (x, y) -> (y, x)
+            if not (math.isfinite(ix) and math.isfinite(iy)) or abs(ix) > limit_x or abs(iy) > limit_y:
+                pen_down = False
+                prev_ix = prev_iy = None
+                continue
+            if prev_ix is not None and (abs(ix - prev_ix) > x_span * 1.2 or abs(iy - prev_iy) > y_span * 1.2):
+                pen_down = False
+
+            pt = canvas._data_to_screen(ix, iy, rect, sc)
+            if not pen_down:
+                path.moveTo(pt)
+                pen_down = True
+            else:
+                path.lineTo(pt)
+            prev_ix, prev_iy = ix, iy
+
+        painter.drawPath(path)
+    
+    def update_pip(self, canvas, ctx: dict):
+        curve = canvas._active_curve()
+        sub_mode = getattr(canvas, "pip_sub_mode", "default")
+        x, dy, d2y, t, dft, d2ft = ctx["x"], ctx["dy"], ctx["d2y"], ctx["t"], ctx["dft"], ctx["d2ft"]
+        is_1to1, _, branches = self._check_inverse_eligibility(curve, sc=ctx["sc"])
+        scope_tag = "전역 1:1" if is_1to1 else f"단조분기 {len(branches)}구간"
+
+        if sub_mode in ("default", "inverse"):
+            with np.errstate(divide="ignore", invalid="ignore"):
+                inv_dy = np.where(np.abs(dy) > 1e-4, 1.0 / dy, np.nan)
+            cur_inv_d = (1.0 / dft) if (math.isfinite(dft) and abs(dft) > 1e-4) else float("nan")
+
+            y_arr, ft = ctx["y"], ctx["ft"]
+            dist_arr = np.sqrt(2.0) * np.abs(x - y_arr)
+            cur_dist = math.sqrt(2.0) * abs(t - ft) if math.isfinite(ft) else float("nan")
+
+            badge_inv = f"(f⁻¹)'={cur_inv_d:.3f}" if math.isfinite(cur_inv_d) else "수직접선"
+            if math.isfinite(cur_dist):
+                badge_inv += f" | d={cur_dist:.3f}"
+
+            canvas.pip_win1.title = f"PIP 1: 역함수 미분 (보라: 거리 d) [{scope_tag}]"
+            canvas.pip_win1.update_data(x, inv_dy, t, cur_inv_d, badge_inv, ys2=dist_arr)
+
+            if sub_mode == "default":
+                kappa_arr = np.abs(d2y) / ((1.0 + dy ** 2) ** 1.5)
+                kt = abs(d2ft) / ((1.0 + dft ** 2) ** 1.5) if (math.isfinite(dft) and math.isfinite(d2ft)) else float("nan")
+                r_str = f"R={1.0/kt:.2f}" if (math.isfinite(kt) and kt > 1e-4) else "R=∞"
+                p1 = canvas.pip_win1.pos()
+                canvas.pip_win2.move(max(12, p1.x() - canvas.pip_win2.width() - 12), p1.y())
+                canvas.pip_win2.show()
+                canvas.pip_win2.raise_()
+                canvas.pip_win2.title = f"PIP 2: 곡률 κ(x) & 접촉원 [{scope_tag}]"
+                canvas.pip_win2.update_data(x, kappa_arr, t, kt, f"κ={kt:.3f}, {r_str}" if math.isfinite(kt) else "NaN")
+            else:
+                canvas.pip_win2.hide()
+        elif sub_mode == "curvature":
+            canvas.pip_win2.hide()
+            kappa_arr = np.abs(d2y) / ((1.0 + dy ** 2) ** 1.5)
+            kt = abs(d2ft) / ((1.0 + dft ** 2) ** 1.5) if (math.isfinite(dft) and math.isfinite(d2ft)) else float("nan")
+            r_str = f"R={1.0/kt:.2f}" if (math.isfinite(kt) and kt > 1e-4) else "R=∞"
+            canvas.pip_win1.title = f"PIP: 곡률 κ(x) & 접촉원 [{scope_tag}]"
+            canvas.pip_win1.update_data(x, kappa_arr, t, kt, f"κ={kt:.3f}, {r_str}" if math.isfinite(kt) else "NaN")
+    
     def render_overlay(self, canvas, painter, rect, sc, y_span, ctx):
         canvas._draw_common_tangent(painter, rect, sc, y_span, ctx)
-        # 1) y = x 대칭선 및 역함수 곡선 (y, x) 투영
-        x_span = max(abs(sc.x_max - sc.x_min), 1.0)
-        canvas._draw_curve(painter, ctx["y"], ctx["x"], rect, sc, x_span, "#14b8a6", 1.7, Qt.PenStyle.DotLine)
-        diag = np.linspace(min(sc.x_min, sc.y_min), max(sc.x_max, sc.y_max), 50)
-        canvas._draw_curve(painter, diag, diag, rect, sc, y_span, "#6b7280", 1.0, Qt.PenStyle.DashLine)
-
-        # 2) 접촉원 (Osculating Circle)
+        curve = canvas._active_curve()
         t, ft, dft = ctx["t"], ctx["ft"], ctx["dft"]
-        h = 1e-4
-        fp, fm = canvas.pkt["eval_fn"](t + h), canvas.pkt["eval_fn"](t - h)
-        d2ft = (fp - 2.0 * ft + fm) / (h * h) if (math.isfinite(fp) and math.isfinite(fm)) else float("nan")
-        if math.isfinite(ft) and math.isfinite(dft) and math.isfinite(d2ft) and abs(d2ft) > 1e-6:
-            nf = 1.0 + dft ** 2
-            R = (nf ** 1.5) / abs(d2ft)
-            cx, cy = t - (dft * nf) / d2ft, ft + nf / d2ft
-            c_pt = canvas._data_to_screen(cx, cy, rect, sc)
-            p_pt = canvas._data_to_screen(t, ft, rect, sc)
-            rx = R / max(sc.x_max - sc.x_min, 1e-9) * rect.width()
-            ry = R / max(sc.y_max - sc.y_min, 1e-9) * rect.height()
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(QColor("#22c55e"), 1.8))
-            painter.drawEllipse(c_pt, rx, ry)
-            painter.setPen(QPen(QColor("#22c55e"), 1.1, Qt.PenStyle.DotLine))
-            painter.drawLine(p_pt, c_pt)
+        sub_mode = getattr(canvas, "pip_sub_mode", "default")
+        show_inverse = sub_mode in ("default", "inverse")
+        show_curvature = sub_mode in ("default", "curvature")
 
-# [저택 10] 합성함수 f(g(x)) 개형 & 연쇄법칙 (보조함수 없으면 f(f(x)) 자동 자기합성)
-class CompositeFuncMension(PIPModeMension):
-    mension_id = 10
-    label = "X. 합성함수 f(g(x)) 개형"
+        if show_inverse:
+            # 1) 항등선 y = x 대칭축 렌더링
+            diag_lo = min(sc.x_min, sc.y_min)
+            diag_hi = max(sc.x_max, sc.y_max)
+            diag = np.linspace(diag_lo, diag_hi, 60)
+            canvas._draw_curve(painter, diag, diag, rect, sc, y_span, "#6b7280", 1.2, Qt.PenStyle.DashLine)
 
-    def update_pip(self, canvas, ctx: dict):
-        x, y, t = ctx["x"], ctx["y"], ctx["t"]
-        yg = canvas.pkt.get("yg")
-        inner = yg if yg is not None else y
-        tag = "f(g(x))" if yg is not None else "f(f(x))"
-        comp_y = np.array([canvas.pkt["eval_fn"](float(v)) if math.isfinite(v) else np.nan for v in inner])
-        gt = canvas.pkt["eval_g_fn"](t) if yg is not None else ctx["ft"]
-        curr_c = canvas.pkt["eval_fn"](gt) if math.isfinite(gt) else float("nan")
-        canvas.pip_win1.title = f"PIP: 합성함수 {tag} 개형"
-        canvas.pip_win1.update_data(
-            x, comp_y, t, curr_c,
-            f"{tag}|_t = {curr_c:.3f}" if math.isfinite(curr_c) else "정의역 이탈"
-        )
+            # 2) 1:1 대응 판정 및 현재 t가 속한 단조 분기 구간만 역함수 투영
+            is_1to1, conflict_y, branches = self._check_inverse_eligibility(curve, sc=sc)
+            x_arr, y_arr = ctx["x"], ctx["y"]
 
-    def render_overlay(self, canvas, painter, rect, sc, y_span, ctx):
-        t = ctx["t"]
-        yg = canvas.pkt.get("yg")
-        gt = canvas.pkt["eval_g_fn"](t) if yg is not None else ctx["ft"]
-        fgt = canvas.pkt["eval_fn"](gt) if math.isfinite(gt) else float("nan")
-        if math.isfinite(gt) and math.isfinite(fgt):
-            p1 = canvas._data_to_screen(t, gt, rect, sc)
-            p2 = canvas._data_to_screen(gt, gt, rect, sc)
-            p3 = canvas._data_to_screen(gt, fgt, rect, sc)
-            painter.setPen(QPen(QColor("#ec4899"), 1.4, Qt.PenStyle.DashLine))
-            painter.drawLine(p1, p2)
-            painter.drawLine(p2, p3)
-            painter.setBrush(QBrush(QColor("#ec4899")))
-            painter.drawEllipse(p1, 4.5, 4.5)
-            painter.drawEllipse(p3, 5.0, 5.0)
+            if is_1to1:
+                self._draw_inverse_branch(canvas, painter, rect, sc, x_arr, y_arr)
+            else:
+                active_branch = None
+                for b_lo, b_hi in branches:
+                    if b_lo <= t <= b_hi:
+                        active_branch = (b_lo, b_hi)
+                        break
+                if active_branch is None and branches:
+                    active_branch = min(branches, key=lambda b: min(abs(t - b[0]), abs(t - b[1])))
+                if active_branch is not None:
+                    b_lo, b_hi = active_branch
 
-# 10대 파생함수 저택 입주 명부 (순서 = 하단 콤보박스 표시 순서)
+                    # (A) 원함수의 비활성 분기 구간 어둡게 마스킹
+                    inactive_mask = (x_arr < b_lo) | (x_arr > b_hi)
+                    y_inactive = np.where(inactive_mask, y_arr, np.nan)
+                    canvas._draw_curve(painter, x_arr, y_inactive, rect, sc, y_span, "#374151", 2.4, Qt.PenStyle.SolidLine)
+
+                    # (B) 현재 활성 분기만 역함수(x <-> y) 투영
+                    active_mask = ~inactive_mask
+                    x_act = np.where(active_mask, x_arr, np.nan)
+                    y_act = np.where(active_mask, y_arr, np.nan)
+                    self._draw_inverse_branch(canvas, painter, rect, sc, x_act, y_act)
+                    
+            # 3) 접점 P(t, f(t)) ↔ 역함수 대칭점 P'(f(t), t) 연결선 및 마커
+            if math.isfinite(ft):
+                p_orig = canvas._data_to_screen(t, ft, rect, sc)
+                p_inv = canvas._data_to_screen(ft, t, rect, sc)
+                painter.setPen(QPen(QColor("#14b8a6"), 1.2, Qt.PenStyle.DotLine))
+                painter.drawLine(p_orig, p_inv)
+
+                if rect.contains(p_inv):
+                    painter.setBrush(QBrush(QColor("#14b8a6")))
+                    painter.setPen(QPen(QColor("#ffffff"), 1.2))
+                    painter.drawEllipse(p_inv, 4.8, 4.8)
+                    painter.setPen(QColor("#5eead4") if canvas.dark_mode else QColor("#0f766e"))
+                    painter.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+                    painter.drawText(p_inv + QPointF(7, -6), f"f⁻¹({ft:.2f})={t:.2f}")
+        if show_curvature:
+        # 4) 접촉원 (Osculating Circle) 및 곡률 반경 벡터 (ctx["d2ft"] 직접 사용)
+            d2ft = ctx["d2ft"]
+            if math.isfinite(ft) and math.isfinite(dft) and math.isfinite(d2ft) and abs(d2ft) > 1e-6:
+                nf = 1.0 + dft ** 2
+                R = (nf ** 1.5) / abs(d2ft)
+                if R < 500.0:
+                    cx, cy = t - (dft * nf) / d2ft, ft + nf / d2ft
+                    c_pt = canvas._data_to_screen(cx, cy, rect, sc)
+                    p_pt = canvas._data_to_screen(t, ft, rect, sc)
+                    rx = R / max(sc.x_max - sc.x_min, 1e-9) * rect.width()
+                    ry = R / max(sc.y_max - sc.y_min, 1e-9) * rect.height()
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.setPen(QPen(QColor("#22c55e"), 1.8))
+                    painter.drawEllipse(c_pt, rx, ry)
+                    painter.setPen(QPen(QColor("#22c55e"), 1.1, Qt.PenStyle.DotLine))
+                    painter.drawLine(p_pt, c_pt)
+                    painter.setBrush(QBrush(QColor("#22c55e")))
+                    painter.drawEllipse(c_pt, 3.2, 3.2)
+
+# 8대 파생함수 저택 입주 명부 (순서 = 하단 콤보박스 표시 순서)
 PIP_MANSIONS: list[PIPModeMension] = [
     ChainDerivativeMension(),
     TangentAreaMension(),
     TangentTriangleMension(),
     IntegralVariationMension(),
     TaylorSeriesMension(),
-    MeanValueTheoremMension(),
-    NewtonRaphsonMension(),
+    MVTMension(),
     ArcLengthMension(),
     InverseCurvatureMension(),
-    CompositeFuncMension(),
 ]
+PIP_DROPDOWN_MANSIONS = [m for m in PIP_MANSIONS if m.mension_id in (1, 2, 3)]
 PIP_MANSION_MAP: dict[int, PIPModeMension] = {m.mension_id: m for m in PIP_MANSIONS}
+MENSION_KEYWORD_MAP: dict[str, tuple[int, str]] = {
+    "deriv": (1, "default"), "diff": (1, "default"),
+    "area": (2, "default"), "tangent_area": (2, "default"),
+    "triangle": (3, "default"), "intercept": (3, "default"),
+    "integral": (4, "default"), "def_int": (4, "default"),
+    "taylor": (5, "default"), "maclaurin": (5, "default"),
+    "mvt": (6, "default"), "mean": (6, "default"),
+    "arc": (7, "default"), "length": (7, "default"),
+    "inv": (8, "inverse"), "inverse": (8, "inverse"), "y=x": (8, "inverse"),
+    "kappa": (8, "curvature"), "curv": (8, "curvature"), "κ": (8, "curvature"),
+}
+MENSION_POPUP_ITEMS: list[tuple[str, str]] = [
+    ("taylor", "테일러 급수 근사 Pₙ(x) & 잔여 오차 (예: [taylor] 또는 [taylor:5])"),
+    ("y=x", "역함수 y=x 대칭 투영 & 거리 함수 d(x)"),
+    ("mvt", "라그랑주 평균값 정리 (MVT) 할선 · 평행 접선"),
+    ("kappa", "곡률 κ(x) & 접촉원 (Osculating Circle)"),
+]
+
+def extract_mension_directive(raw_expr: str):
+    """반환: (clean_expr, target_mid, sub_mode, custom_n)"""
+    for m in re.finditer(r"\[([a-zA-Z0-9_=+\-κ()]+)(?::(\d+))?\]+", raw_expr):
+        kw = m.group(1).lower().strip()
+        mapped = MENSION_KEYWORD_MAP.get(kw)
+        if mapped is not None:
+            target_mid, sub_mode = mapped
+            custom_n = int(m.group(2)) if m.group(2) else None
+            clean_expr = (raw_expr[:m.start()] + raw_expr[m.end():]).strip()
+            return clean_expr, target_mid, sub_mode, custom_n
+    return raw_expr.strip(), None, "default", None
+
+# endregion
 
 class CalcTechIntegratedCanvas(QWidget):
 
-    def __init__(self, on_point_picked=None, on_view_changed=None, parent=None):
+    def __init__(self, on_point_picked=None, on_view_changed=None, on_pip_toggled=None, parent=None):
         super().__init__(parent)
-        self.setMinimumSize(860, 620)
+        self.setMinimumSize(640, 420)
         self.setMouseTracking(True)
-
+        
         self.on_point_picked = on_point_picked
         self.on_view_changed = on_view_changed
+        self.on_pip_toggled = on_pip_toggled
+        self.feature_filter = FeatureAnchorFilter(neighbor_cycles=1)
+        self._visible_kps: list[dict] = []
+        self._guide_items: list[dict] = []
+        self._envelope_cache: dict[tuple, dict | None] = {}
+        self._periodic_bounds_cache: dict[tuple[str, str], tuple[float, float, float]] = {}
+        self._pocket_int_cache: dict[tuple, tuple[float, str]] = {}
 
         self.pkt = None
         self.pip_mode_idx = 0
@@ -1698,10 +3557,24 @@ class CalcTechIntegratedCanvas(QWidget):
         self.is_improper_integral = False
         self.int_xs = np.array([])
         self.int_ys = np.array([])
+        self.is_panned = False
+        self._press_pos = None
+        self.calc_mode = False
+        self.calc_result = None
+        self.show_extrema_eq = True   # sin/cos/tanh/atan 최대·최소값 방정식 표시 여부
+        self.hover_snap_info = None
+        self._pocket_int_cache.clear()
+        self.pip_target = "f"
+
+        # 정적분 클릭 고정용 상태 변수 (월드 좌표 x 기준)
+        self.integral_anchors = []             # 확정된 구간 끝점 [a, b] (최대 2개)
+        self.integral_target = "f"             # 적분 대상 함수 ("f" 또는 "g")
+        self.integral_hover_x = None           # 1개만 찍혔을 때 마우스를 따라다니는 임시 끝점
+        self.integral_cached = None            # (수치값, 무리수 복원 문자열) 캐시
 
         # 플로팅 PIP 인스턴스 관리 (최대 2개: 주 PIP + 연쇄 2차 PIP)
         self.pip_win1 = DraggablePIPWidget(self, "PIP 1", on_close=self._on_pip_closed, on_inner_click=self._on_pip1_clicked)
-        self.pip_win2 = DraggablePIPWidget(self, "PIP 2", on_close=self._on_pip_closed)
+        self.pip_win2 = DraggablePIPWidget(self, "PIP 2", on_close=self._on_pip_closed, on_inner_click=self._on_pip2_clicked)
         self.pip_win1.hide()
         self.pip_win2.hide()
 
@@ -1709,18 +3582,35 @@ class CalcTechIntegratedCanvas(QWidget):
         self.pip_cascade_2nd = False     # 4번 모드에서 PIP 1 클릭 시 f''(x) 연쇄 오픈 여부
         self.selected_area_rule = "func_tan"  # 1A번 모드에서 선택된 영역 유형 ("func_tan" | "tan_axes")
 
+        self.active_mension = PIP_MANSIONS[0]
+        self.pip_mode_idx = self.active_mension.mension_id
+        self.pip_custom_n = None
+        self._pip_win1_positioned = False
+        self.pip_formula_win = PIPFormulaPopup(self)
+
+        self.pip_sub_mode = "default"
+        self.pip_y = 0.0
+        self._pip_drag_target = "t"
+        
+        # _sync_pip_bar()에서 참조하는 기준점 t 조절 슬라이더 (상단/하단 바에 배치)
+        self.slider_t = QSlider(Qt.Orientation.Horizontal, self)
+        self.slider_t.setRange(0, 1000)
+        self.slider_t.setValue(500)
+        self.slider_t.setFixedWidth(160)
+        self.slider_t.hide()
+        self.slider_t.valueChanged.connect(self._on_pip_slider_changed)
+
         # 레이어 표시 토글 상태
         self.show_f = True
         self.show_g = True
         self.analyze_f = True
-        self.analyze_g = False  # 보조함수는 필요 시 [분석] 버튼으로 켜도록 기본 False 
-        self.show_derivative = True
+        self.analyze_g = False  # 보조함수는 필요 시 [분석] 버튼으로 켜도록 기본 False
+        self.show_derivative = False
         self.show_asymptotes = True
         self.show_keypoints = True
-        self.show_integral = True
-        self.show_pip = True
+        self.show_integral = False
+        self.show_pip = False
         self.dark_mode = True
-        self.symlog_y = False
 
         # 마우스 상태
         self.hovered_pocket = None
@@ -1730,1410 +3620,2294 @@ class CalcTechIntegratedCanvas(QWidget):
         self.pan_start_range = None
         self.secant_pts = []
 
+        self.is_panned = False                 # 새 수식 실행 직후에는 원점 기준 유지
+        self.integral_anchors.clear()
+        self.integral_hover_x = None
+        self.integral_cached = None
+
         # 여백 설정
         self.margin_left = 68
         self.margin_right = 28
         self.margin_top = 46
         self.margin_bottom = 46
 
-    def clear_canvas(self):
-        if self.pkt and "cleanup_fn" in self.pkt:
-            self.pkt["cleanup_fn"]()
-        # 마우스 상태
-        self.hover_pos = None
-        self.is_panning = False
-        self.pan_start_pos = None
-        self.pan_start_range = None  # (x_min, x_max, y_min, y_max)
-        self.hovered_pocket = None
+        self.pip_bar = QWidget(self)
+        self.pip_bar.setStyleSheet(
+            "QWidget { background: rgba(24, 26, 31, 235); border: 1px solid #374151; border-radius: 6px; }"
+        )
+        pb_lay = QHBoxLayout(self.pip_bar)
+        pb_lay.setContentsMargins(10, 5, 10, 5)
+        pb_lay.setSpacing(8)
 
-        # 개별 함수 분석 토글 상태
-        self.analyze_f = True
-        self.analyze_g = False
+        lbl_m = QLabel("PIP 모드:")
+        lbl_m.setStyleSheet("color:#cbd5e1; font-size:11px; border:none; background:transparent;")
+        self.combo_pip = QComboBox()
+        self.combo_pip.setMinimumWidth(190)
+        for m in PIP_DROPDOWN_MANSIONS:
+            self.combo_pip.addItem(m.label, m.mension_id)
+        self.combo_pip.setStyleSheet("color:#f3f4f6; background:#1f2937; border:1px solid #4b5563; border-radius:4px; padding:2px 6px;")
 
-    def set_packet(self, pkt, init_a, init_b):
-        if self.pkt and "cleanup_fn" in self.pkt:
-            self.pkt["cleanup_fn"]()
-        self.pkt = pkt
-        self.hovered_pocket = None
-        self.update_integral_bounds(init_a, init_b)
+        self.lbl_n = QLabel("차수 n:")
+        self.lbl_n.setStyleSheet("color:#cbd5e1; font-size:11px; border:none; background:transparent;")
+        self.spin_n = QSpinBox()
+        self.spin_n.setRange(1, 10)
+        self.spin_n.setValue(self.param_n)
+        self.spin_n.setFixedWidth(52)
+
+        self.lbl_a = QLabel("기준점 a:")
+        self.lbl_a.setStyleSheet("color:#cbd5e1; font-size:11px; border:none; background:transparent;")
+        self.spin_a = QDoubleSpinBox()
+        self.spin_a.setRange(-100.0, 100.0)
+        self.spin_a.setSingleStep(0.25)
+        self.spin_a.setValue(self.int_a)
+        self.spin_a.setFixedWidth(74)
+
+        self.lbl_t = QLabel(f"t = {self.param_t:.2f}")
+        self.lbl_t.setStyleSheet("color:#60a5fa; font-size:11px; font-weight:bold; border:none; background:transparent;")
+
+        self.btn_pip_close = QPushButton("× PIP 닫기")
+        self.btn_pip_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_pip_close.setStyleSheet("color:#fca5a5; background:#3f1d1d; border:1px solid #7f1d1d; border-radius:4px; padding:2px 8px; font-size:11px;")
+
+        for w in (lbl_m, self.combo_pip, self.lbl_n, self.spin_n, self.lbl_a, self.spin_a, self.lbl_t, self.btn_pip_close):
+            pb_lay.addWidget(w)
+
+        self.pip_bar.adjustSize()
+        self.pip_bar.hide()
+
+        self.combo_pip.currentIndexChanged.connect(self._on_pip_combo_changed)
+        self.spin_n.valueChanged.connect(self._on_pip_n_changed)
+        self.spin_a.valueChanged.connect(self._on_pip_a_changed)
+        self.btn_pip_close.clicked.connect(self.close_all_pips)
+
+    def _active_curve(self) -> dict:
+        if self.pkt and "curves" in self.pkt:
+            c = self.pkt["curves"].get(getattr(self, "pip_target", "f"))
+            if c is not None:
+                return c
+            if self.pkt["curves"].get("f") is not None:
+                return self.pkt["curves"]["f"]
+            if self.pkt["curves"].get("g") is not None:
+                return self.pkt["curves"]["g"]
+        return self.pkt
+
+    def _on_pip_slider_changed(self, value: int):
+        if not self.pkt:
+            return
+        sc = self.pkt["scale"]
+        t_val = sc.x_min + (value / 1000.0) * (sc.x_max - sc.x_min)
+        self.param_t = float(t_val)
+        self.lbl_t.setText(f"t = {self.param_t:.2f}")
         self._refresh_floating_pips()
-        
-    def set_params(self, mode_idx: int, t: float, n: int, a: float, b: float):
-        self.pip_mode_idx = mode_idx
-        self.param_t = t
-        self.param_n = n
-        self.update_integral_bounds(a, b)
+        self.update()     
+    
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.pip_bar.isVisible():
+            self.pip_bar.adjustSize()
+            self.pip_bar.move((self.width() - self.pip_bar.width()) // 2, 10)
 
-    def update_integral_bounds(self, a, b):
-        self.int_a = a
-        self.int_b = b
-        self.is_improper_integral = False
-        if not self.pkt:
-            return
-        lo, hi = (a, b) if a <= b else (b, a)
-        if abs(hi - lo) < 1e-9:
-            self.int_xs = np.array([])
-            self.int_ys = np.array([])
-            self.int_val = 0.0
+    def _sync_pip_bar(self):
+        m = self.active_mension
+        # 콤보박스 동기화
+        idx = self.combo_pip.findData(m.mension_id)
+        if idx >= 0 and self.combo_pip.currentIndex() != idx:
+            self.combo_pip.blockSignals(True)
+            self.combo_pip.setCurrentIndex(idx)
+            self.combo_pip.blockSignals(False)
+        # 옵션 노출 여부 결정
+        show_n = bool(getattr(m, "needs_n", False)) and getattr(self, "pip_custom_n", None) is None
+        show_a = bool(getattr(m, "needs_a", False))
+        self.lbl_n.setVisible(show_n)
+        self.spin_n.setVisible(show_n)
+        self.lbl_a.setVisible(show_a)
+        self.spin_a.setVisible(show_a)
+        self.lbl_t.setText(f"t = {self.param_t:.2f}")
+
+        if hasattr(self, "slider_t"):
+            sc = self.pkt["scale"] if self.pkt else None
+            if sc is not None and sc.x_max > sc.x_min:
+                ratio = (self.param_t - sc.x_min) / (sc.x_max - sc.x_min)
+                self.slider_t.blockSignals(True)
+                self.slider_t.setValue(int(np.clip(round(ratio * 1000.0), 0, 1000)))
+                self.slider_t.blockSignals(False)
+                
+        self.pip_bar.adjustSize()
+        self.pip_bar.move((self.width() - self.pip_bar.width()) // 2, 10)
+        self.pip_bar.setVisible(self.pip_active)
+        if self.pip_active:
+            self.pip_bar.raise_()
+
+    def _on_pip_combo_changed(self):
+        mid = self.combo_pip.currentData()
+        if mid is not None:
+            self._switch_pip_mension(int(mid))
+
+    def _on_pip_n_changed(self, val: int):
+        self.param_n = int(val)
+        if self.pip_active:
+            self._refresh_floating_pips()
             self.update()
-            return
 
-        # 적분 구간 (lo, hi) 내부에 수직 점근선(type == 0) 존재 여부 확인
-        for asymp in self.pkt.get("asymptotes", []):
-            if asymp["confirmed"] and asymp["type"] == 0:
-                vx = asymp["value"]
-                if lo < vx < hi:
-                    self.is_improper_integral = True
-                    break
+    def _on_pip_a_changed(self, val: float):
+        self.int_a = float(val)
+        if self.pip_active:
+            self._refresh_floating_pips()
+            self.update()
 
-        self.int_xs, self.int_ys = self.pkt["sample_interval_fn"](lo, hi, 350)
-        if self.is_improper_integral:
-            self.int_val = float("nan")
-        else:
-            self.int_val = self.pkt["integrate_fn"](a, b)
-        self.update()
+    def _switch_pip_mension(self, mension_id: int, custom_n: int | None = None):
+        self.active_mension = PIP_MANSION_MAP.get(mension_id, PIP_MANSIONS[0])
+        self.pip_mode_idx = self.active_mension.mension_id
+        self.pip_custom_n = custom_n
+        if custom_n is not None:
+            self.param_n = int(custom_n)
+            self.spin_n.blockSignals(True)
+            self.spin_n.setValue(self.param_n)
+            self.spin_n.blockSignals(False)
+        self.pip_cascade_2nd = False
+        self.pip_win2.hide()
+        if hasattr(self, "pip_formula_win"):
+            self.pip_formula_win.hide()
 
-    def _plot_rect(self) -> QRectF:
-        w = max(self.width() - self.margin_left - self.margin_right, 80)
-        h = max(self.height() - self.margin_top - self.margin_bottom, 80)
-        return QRectF(self.margin_left, self.margin_top, w, h)
+        # 8번(역함수 & 접촉원) 진입 시 자동으로 1:1 비율 적용 요청
+        if getattr(self.active_mension, "auto_1to1", False) and self.on_pip_toggled:
+            win = self.window()
+            if hasattr(win, "combo_scale_target") and win.combo_scale_target.currentIndex() != 2:
+                win.combo_scale_target.setCurrentIndex(2)
+        self._sync_pip_bar()
+        if getattr(self, "pip_active", False):
+            self._refresh_floating_pips()
+            self.update()
 
-    def _transform_y(self, y: float) -> float:
-        if not self.symlog_y:
-            return y
-        linthresh = 0.5
-        if abs(y) <= linthresh:
-            return y
-        sign = 1.0 if y > 0 else -1.0
-        return sign * (linthresh + math.log10(abs(y) / linthresh))
-
-    def _inv_transform_y(self, ty: float) -> float:
-        if not self.symlog_y:
-            return ty
-        linthresh = 0.5
-        if abs(ty) <= linthresh:
-            return ty
-        sign = 1.0 if ty > 0 else -1.0
-        return sign * linthresh * (10.0 ** (abs(ty) - linthresh))
-
-    def _y_bounds(self, sc: AScale):
-        return self._transform_y(sc.y_min), self._transform_y(sc.y_max)
-
-    def _data_to_screen(self, x: float, y: float, rect: QRectF, sc: AScale) -> QPointF:
-        ty = self._transform_y(y)
-        ty_min, ty_max = self._y_bounds(sc)
-        sx = rect.left() + (x - sc.x_min) / max(sc.x_max - sc.x_min, 1e-9) * rect.width()
-        sy = rect.bottom() - (ty - ty_min) / max(ty_max - ty_min, 1e-9) * rect.height()
-        return QPointF(sx, sy)
-
-    def _screen_to_data(self, pos: QPointF, rect: QRectF, sc: AScale):
-        ty_min, ty_max = self._y_bounds(sc)
-        x = sc.x_min + (pos.x() - rect.left()) / rect.width() * (sc.x_max - sc.x_min)
-        ty = ty_min + (rect.bottom() - pos.y()) / rect.height() * (ty_max - ty_min)
-        return x, self._inv_transform_y(ty)
-
-    # 마우스 인터랙션
-    def mouseMoveEvent(self, event):
-        self.hover_pos = event.position()
-        if self.is_panning and self.pkt and self.pan_start_pos is not None and self.pan_start_range is not None:
-            rect = self._plot_rect()
-            x0, x1, y0, y1 = self.pan_start_range
-
-            dx_px = event.position().x() - self.pan_start_pos.x()
-            dy_px = event.position().y() - self.pan_start_pos.y()
-
-            dx_data = -dx_px / rect.width() * (x1 - x0)
-
-            ty0, ty1 = self._transform_y(y0), self._transform_y(y1)
-            dty_data = dy_px / rect.height() * (ty1 - ty0)
-            new_ymin = self._inv_transform_y(ty0 + dty_data)
-            new_ymax = self._inv_transform_y(ty1 + dty_data)
-
-            if self.on_view_changed:
-                self.on_view_changed(x0 + dx_data, x1 + dx_data, new_ymin, new_ymax, False)
-        self.update()
-
-    def leaveEvent(self, event):
-        self.hover_pos = None
-        self.is_panning = False
-        self.update()
-
-    def mousePressEvent(self, event):
-        if not self.pkt:
-            return
-        rect = self._plot_rect()
-        pos = event.position()
-        if not rect.contains(pos):
-            return
-
-        sc = self.pkt["scale"]
-        dx, dy = self._screen_to_data(pos, rect, sc)
-        mods = event.modifiers()
-
-        # Shift+클릭 또는 PIP 분석 모드 활성 상태에서 곡선/영역 클릭 시 트리거 발동
-        if event.button() == Qt.MouseButton.LeftButton and (mods & Qt.KeyboardModifier.ShiftModifier):
-            self._trigger_pip_at(dx, dy)
-            return
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._click_start_pos = pos
-            self.is_panning = True
-            self.pan_start_pos = pos
-            self.pan_start_range = (sc.x_min, sc.x_max, sc.y_min, sc.y_max)
-            
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton and self.is_panning:
-            self.is_panning = False
-            moved = (event.position() - getattr(self, "_click_start_pos", event.position())).manhattanLength()
-            if moved < 4 and self.show_pip and self.pkt:
-                rect = self._plot_rect()
-                dx, dy = self._screen_to_data(event.position(), rect, self.pkt["scale"])
-                self._trigger_pip_at(dx, dy)
-                return
-            if self.pkt and self.on_view_changed:
-                sc = self.pkt["scale"]
-                self.on_view_changed(sc.x_min, sc.x_max, sc.y_min, sc.y_max, True)
-
-    def wheelEvent(self, event):
-        if not self.pkt:
-            return
-        rect = self._plot_rect()
-        pos = event.position()
-        if not rect.contains(pos):
-            return
-
-        sc = self.pkt["scale"]
-        cx, cy = self._screen_to_data(pos, rect, sc)
-        factor = 0.85 if event.angleDelta().y() > 0 else 1.18
-
-        new_xmin = cx - (cx - sc.x_min) * factor
-        new_xmax = cx + (sc.x_max - cx) * factor
-
-        ty_min, ty_max = self._y_bounds(sc)
-        cty = self._transform_y(cy)
-        new_ymin = self._inv_transform_y(cty - (cty - ty_min) * factor)
-        new_ymax = self._inv_transform_y(cty + (ty_max - cty) * factor)
-
-        if (new_xmax - new_xmin) > 1e-4 and (new_ymax - new_ymin) > 1e-4 and self.on_view_changed:
-            self.on_view_changed(new_xmin, new_xmax, new_ymin, new_ymax, True)
-
-    #10대 파생함수 파이프라인
     def _build_pip_context(self) -> dict:
-        x, y, dy, d2y = self.pkt["x"], self.pkt["y"], self.pkt["dy"], self.pkt["d2y"]
-        sc, t = self.pkt["scale"], self.param_t
-        idx_t = int(np.clip(round((t - sc.x_min) / max(sc.x_max - sc.x_min, 1e-9) * (len(x) - 1)), 0, len(x) - 1))
+        sc = self.pkt["scale"]
+        c = self._active_curve()
+        x = c["x"]
+        y = c["y"]
+        dy = c["dy"]
+        d2y = c["d2y"]
+        idx_t = int(np.clip(round((self.param_t - sc.x_min) / max(sc.x_max - sc.x_min, 1e-9) * (len(x) - 1)), 0, len(x) - 1))
+        t = float(self.param_t)
+        ft = c["eval_fn"](t)
+        dft = c["eval_df_fn"](t)
+        d2ft = float(d2y[idx_t]) if math.isfinite(d2y[idx_t]) else float("nan")
         return {
-            "x": x, "y": y, "dy": dy, "d2y": d2y, "sc": sc, "t": t, "idx_t": idx_t,
-            "ft": float(y[idx_t]) if math.isfinite(y[idx_t]) else float("nan"),
-            "dft": float(dy[idx_t]) if math.isfinite(dy[idx_t]) else float("nan"),
-            "d2ft": float(d2y[idx_t]) if math.isfinite(d2y[idx_t]) else float("nan"),
+            "sc": sc, "x": x, "y": y, "dy": dy, "d2y": d2y,
+            "idx_t": idx_t, "t": t, "ft": ft, "dft": dft, "d2ft": d2ft,
+            "eval_fn": c["eval_fn"], "eval_df_fn": c["eval_df_fn"], "integrate_fn": c["integrate_fn"],
+            "target": getattr(self, "pip_target", "f"),
         }
 
     def _draw_common_tangent(self, painter: QPainter, rect: QRectF, sc: AScale, y_span: float, ctx: dict):
         t, ft, dft = ctx["t"], ctx["ft"], ctx["dft"]
-        if math.isfinite(ft) and math.isfinite(dft):
-            self._draw_curve(painter, ctx["x"], dft * (ctx["x"] - t) + ft, rect, sc, y_span, "#ef4444", 1.5, Qt.PenStyle.DashLine)
-            pt = self._data_to_screen(t, ft, rect, sc)
-            painter.setBrush(QBrush(QColor("#ef4444")))
-            painter.setPen(QPen(QColor("#ffffff"), 1.2))
-            painter.drawEllipse(pt, 5.5, 5.5)
-
-    def _trigger_pip_at(self, dx: float, dy: float):
-        mension = PIP_MANSION_MAP.get(self.pip_mode_idx)
-        if mension and mension.on_canvas_click(self, dx, dy):
+        if not (math.isfinite(ft) and math.isfinite(dft)):
             return
-        self.pip_active = True
-        if not self.pip_win1.isVisible():
-            rect = self._plot_rect()
-            self.pip_win1.move(int(rect.right() - self.pip_win1.width() - 18), int(rect.bottom() - self.pip_win1.height() - 18))
-            self.pip_win1.show()
-            self.pip_win1.raise_()
-        if self.on_point_picked:
-            self.on_point_picked("t", dx)
-        self._refresh_floating_pips()
-        self.update()
+        pt = self._data_to_screen(t, ft, rect, sc)
+        tan_y = dft * (ctx["x"] - t) + ft
+        self._draw_curve(painter, ctx["x"], tan_y, rect, sc, y_span, "#f59e0b", 1.8, Qt.PenStyle.DashLine)
+        painter.setPen(QPen(QColor("#9ca3af"), 1.0, Qt.PenStyle.DotLine))
+        painter.drawLine(pt, QPointF(pt.x(), rect.bottom()))
+        painter.setBrush(QBrush(QColor("#f59e0b")))
+        painter.setPen(QPen(QColor("#ffffff"), 1.4))
+        painter.drawEllipse(pt, 5.5, 5.5)
+
+    def _apply_mension_1to1(self, canvas):
+        win = canvas.window()
+        if hasattr(win, "combo_scale_target"):
+            win.combo_scale_target.setCurrentIndex(2)
 
     def _on_pip1_clicked(self):
-        mension = PIP_MANSION_MAP.get(self.pip_mode_idx)
-        if mension and self.pkt:
-            mension.on_pip1_click(self)
+        if not self.pkt or not self.pip_active:
+            return
+        self.active_mension.on_pip1_click(self)
 
-    def _on_pip_closed(self, widget):
-        if widget is self.pip_win1:
+        # PIP 1 위쪽에 WYSIWYG 수식 팝업 오픈
+        items = compute_pip_symbolic_formulas(
+            self.pkt, self.active_mension.mension_id, self.param_t, self.param_n,
+            sub_mode=getattr(self, "pip_sub_mode", "default"),
+            target=getattr(self, "pip_target", "f"),
+        )
+        p1 = self.pip_win1.pos()
+        anchor = QPointF(p1.x(), max(12, p1.y() - 165))
+        self.pip_formula_win.lbl_title.setText(f"{self.active_mension.label} — WYSIWYG 수식")
+        self.pip_formula_win.show_formulas(items, anchor_pos=anchor)
+
+    def _on_pip2_clicked(self):
+        if not self.pkt or not self.pip_active:
+            return
+        items = compute_pip_symbolic_formulas(
+            self.pkt, self.active_mension.mension_id, self.param_t, self.param_n,
+            sub_mode=getattr(self, "pip_sub_mode", "default"),
+            target=getattr(self, "pip_target", "f"),
+        )
+        p2 = self.pip_win2.pos()
+        anchor = QPointF(p2.x(), max(12, p2.y() - 165))
+        self.pip_formula_win.lbl_title.setText(f"{self.active_mension.label} — 연쇄 WYSIWYG 수식")
+        self.pip_formula_win.show_formulas(items, anchor_pos=anchor)
+
+    def _on_pip_closed(self, sender_widget):
+        if not self.pip_win1.isVisible() and not self.pip_win2.isVisible():
             self.pip_active = False
             self.pip_cascade_2nd = False
-            self.pip_win2.hide()
-            self.update()
-        elif widget is self.pip_win2:
-            self.pip_cascade_2nd = False
+            self.pip_bar.hide()
+            if hasattr(self, "pip_formula_win"):
+                self.pip_formula_win.hide()
+            if self.on_pip_toggled:
+                self.on_pip_toggled(False)
+        self.update()
 
+    def close_all_pips(self):
+        self.pip_active = False
+        self.pip_cascade_2nd = False
+        self.pip_sub_mode = "default"
+        self.pip_win1.hide()
+        self.pip_win2.hide()
+        self.pip_bar.hide()
+        if hasattr(self, "pip_formula_win"):
+            self.pip_formula_win.hide()
+        self._switch_pip_mension(1)
+        if self.on_pip_toggled:
+            self.on_pip_toggled(False)
+        self.update()
+
+    def _trigger_pip_at(self, dx: float, dy: float):
+        if not self.pkt:
+            return
+        self.param_t = float(dx)
+        self.pip_y = float(dy)
+        self.pip_active = True
+        self.pip_win1.show()
+        self.pip_win1.raise_()
+        if not self._pip_win1_positioned:
+            self.pip_win1.move(max(12, self.width() - self.pip_win1.width() - 18), 54)
+            self._pip_win1_positioned = True
+        self._sync_pip_bar()
+        self._refresh_floating_pips()
+        self.update()
+        
     def _refresh_floating_pips(self):
-        if not self.pkt or not self.show_pip or not self.pip_active:
-            self.pip_win1.hide()
-            self.pip_win2.hide()
+        if not self.pkt or not self.pip_active:
             return
-        mension = PIP_MANSION_MAP.get(self.pip_mode_idx)
-        if mension:
-            mension.update_pip(self, self._build_pip_context())
+        ctx = self._build_pip_context()
+        self.active_mension.update_pip(self, ctx)
+ 
+    def set_packet(self, pkt, int_a=None, int_b=None, int_val=0.0, int_xs=None, int_ys=None, is_improper=False):
+        self.pkt = pkt
+        if int_a is not None: self.int_a = int_a
+        if int_b is not None: self.int_b = int_b
+        self._visible_kps = []
+        self._guide_items = []
+        self.hover_snap_info = None
+        if len(self._envelope_cache) > 16:
+            self._envelope_cache.clear()
+        self.int_val = int_val
+        self.is_improper_integral = is_improper
+        self.int_xs = np.array([]) if int_xs is None else np.asarray(int_xs, dtype=float)
+        self.int_ys = np.array([]) if int_ys is None else np.asarray(int_ys, dtype=float)
+        self.update()
+        
+    def set_params(self, pip_mode_idx, t, n, int_a, int_b, int_val, int_xs, int_ys):
+        self.pip_mode_idx = pip_mode_idx
+        self.param_t = t
+        self.param_n = n
+        self.int_a = int_a
+        self.int_b = int_b
+        self.int_val = int_val
+        self.int_xs = int_xs
+        self.int_ys = int_ys
+        self.update()
 
-    def _render_active_pip_mode(self, painter: QPainter, main_rect: QRectF, sc: AScale, y_span):
-        if not self.pip_active:
+    def _plot_rect(self) -> QRectF:
+        return QRectF(
+            self.margin_left,
+            self.margin_top,
+            max(self.width() - self.margin_left - self.margin_right, 100),
+            max(self.height() - self.margin_top - self.margin_bottom, 100),
+        )
+
+    def _data_to_screen(self, x, y, rect: QRectF, sc: AScale) -> QPointF:
+        sx = rect.left() + (x - sc.x_min) / max(sc.x_max - sc.x_min, 1e-12) * rect.width()
+        sy = rect.bottom() - (y - sc.y_min) / max(sc.y_max - sc.y_min, 1e-12) * rect.height()
+        return QPointF(sx, sy)
+
+    def _screen_to_data(self, pos: QPointF, rect: QRectF, sc: AScale):
+        dx = sc.x_min + (pos.x() - rect.left()) / max(rect.width(), 1.0) * (sc.x_max - sc.x_min)
+        dy = sc.y_max - (pos.y() - rect.top()) / max(rect.height(), 1.0) * (sc.y_max - sc.y_min)
+        return dx, dy
+
+    def _find_nearest_integral_pocket(self, dx: float):
+        if not self.pkt: return None
+        sc = self.pkt["scale"]
+        xs = self.pkt["x"]
+        # x절편(0)과 두 함수 교점(5)을 정렬해 인접 구간 생성
+        pts = sorted(
+            kp["x"] for kp in self.pkt["keypoints"]
+            if kp["type"] in (0, 5) and sc.x_min <= kp["x"] <= sc.x_max
+        )
+        # 양 끝단도 경계에 포함
+        bounds = [sc.x_min] + pts + [sc.x_max]
+        for i in range(len(bounds) - 1):
+            a, b = bounds[i], bounds[i + 1]
+            if a <= dx <= b and (b - a) > 1e-3:
+                return (a, b)
+        return None
+
+    def mousePressEvent(self, event):
+        if not self.pkt: return
+        pos = event.position()
+        rect = self._plot_rect()
+        sc = self.pkt["scale"]
+
+        # 좌클릭: 팬(화면 이동) 또는 클릭 판별 준비
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._press_pos = pos
+            self._pip_drag_target = "t"
+            if self.pip_active and getattr(self.active_mension, "needs_a", False) and self.pkt:
+                curve = self._active_curve()
+                fa = curve["eval_fn"](self.int_a)
+                if math.isfinite(fa):
+                    x_span = max(sc.x_max - sc.x_min, 1e-12)
+                    y_span = max(sc.y_max - sc.y_min, 1e-12)
+                    ax_px = rect.left() + (self.int_a - sc.x_min) / x_span * rect.width()
+                    ay_px = rect.bottom() - (fa - sc.y_min) / y_span * rect.height()
+                    if math.hypot(pos.x() - ax_px, pos.y() - ay_px) <= 15.0:
+                        self._pip_drag_target = "a"
+            elif not self.pip_active:
+                self.is_panning = True
+                self.pan_start_pos = pos
+                self.pan_start_range = (sc.x_min, sc.x_max, sc.y_min, sc.y_max)
+
+        # 우클릭: 영역 내부(정적분) / 곡선 위(PIP 파생함수) 자동 분기
+        if event.button() == Qt.MouseButton.RightButton:
+            dx, dy = self._screen_to_data(pos, rect, sc)
+
+            # 1) 정적분 구간 내부 우클릭 -> 정적분 변화량 저택(4번)
+            if self.show_integral and min(self.int_a, self.int_b) <= dx <= max(self.int_a, self.int_b):
+                self._switch_pip_mension(4)
+                self._trigger_pip_at(self.param_t, dy)
+                return
+
+            # 2) 곡선 위(f 또는 g 중 15px 이내 더 가까운 곡선) 우클릭 -> 현재 활성 저택
+            best_target, best_dist = None, 15.0
+            for key, is_vis, ev_fn in (
+                ("f", self.show_f, self.pkt["eval_fn"]),
+                ("g", self.show_g and self.pkt.get("yg") is not None, self.pkt["eval_g_fn"]),
+            ):
+                if not is_vis:
+                    continue
+                yv = ev_fn(dx)
+                if math.isfinite(yv):
+                    py = self._data_to_screen(dx, yv, rect, sc).y()
+                    dist = abs(pos.y() - py)
+                    if dist <= best_dist:
+                        best_dist = dist
+                        best_target = key
+            if best_target is not None:
+                self.pip_target = best_target
+                self._trigger_pip_at(dx, dy)
+                return
+
+    def mouseMoveEvent(self, event):
+        if not self.pkt: return
+        pos = event.position()
+        rect = self._plot_rect()
+        sc = self.pkt["scale"]
+
+        # 0) 플로팅 PIP 활성 상태에서 좌클릭 드래그 -> 실시간 슬라이딩
+        if self.pip_active and (event.buttons() & Qt.MouseButton.LeftButton):
+            dx, dy = self._screen_to_data(pos, rect, sc)
+            if getattr(self, "_pip_drag_target", "t") == "a":
+                self.int_a = dx
+                self.spin_a.blockSignals(True)
+                self.spin_a.setValue(dx)
+                self.spin_a.blockSignals(False)
+                self._refresh_floating_pips()
+                self.update()
+            else:
+                self._trigger_pip_at(dx, dy)
             return
-        mension = PIP_MANSION_MAP.get(self.pip_mode_idx)
-        if mension:
-            mension.render_overlay(self, painter, main_rect, sc, y_span, self._build_pip_context())
-    # 메인 페인팅 파이프라인
+
+        # 1) 드래그 팬(이동)
+        if self.is_panning and self.pan_start_pos is not None:
+            dx_px = pos.x() - self.pan_start_pos.x()
+            dy_px = pos.y() - self.pan_start_pos.y()
+            x0, x1, y0, y1 = self.pan_start_range
+            shift_x = -(dx_px / max(rect.width(), 1.0)) * (x1 - x0)
+            shift_y = (dy_px / max(rect.height(), 1.0)) * (y1 - y0)
+            sc.x_min, sc.x_max = x0 + shift_x, x1 + shift_x
+            sc.y_min, sc.y_max = y0 + shift_y, y1 + shift_y
+            self.is_panned = True
+            self.update()
+            return
+
+        self.hover_pos = pos
+        if rect.contains(pos):
+            dx, dy = self._screen_to_data(pos, rect, sc)
+            self.hovered_pocket = self._find_nearest_integral_pocket(dx)
+            if self.show_integral and len(self.integral_anchors) == 1:
+                self.integral_hover_x = self._snap_x_for_integral(dx, pos, rect, sc)
+            else:
+                self.integral_hover_x = None
+            # 지오지브라 스타일 마우스 스냅 좌표 계산
+            self._update_geogebra_hover_snap(pos, rect, sc)
+        else:
+            self.hovered_pocket = None
+            self.integral_hover_x = None
+            self.hover_snap_info = None
+        self.update()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.pkt:
+            pos = event.position()
+            rect = self._plot_rect()
+            sc = self.pkt["scale"]
+            was_click = (self._press_pos is not None and (pos - self._press_pos).manhattanLength() < 6)
+            self.is_panning = False
+            self._press_pos = None
+
+            if was_click and rect.contains(pos):
+                dx, dy = self._screen_to_data(pos, rect, sc)
+                if self.show_integral:
+                    self._handle_integral_click(dx, pos, rect, sc)
+                    self.update()
+                    return
+                if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) or (self.show_pip and not self.show_integral):
+                    if self.pip_active:
+                        handled = self.active_mension.on_canvas_click(self, dx, dy)
+                        if handled:
+                            return
+                    self._trigger_pip_at(dx, dy)
+                    return
+                if self.on_point_picked:
+                    self.on_point_picked(dx)
+            elif not was_click and self.on_view_changed:
+                xs = self.pkt["x"]
+                need_re = (sc.x_min < xs[0] or sc.x_max > xs[-1])
+                self.on_view_changed(sc.x_min, sc.x_max, sc.y_min, sc.y_max, need_re)
+            self.update()
+
+    def wheelEvent(self, event):
+        if not self.pkt or self.pip_active: return
+        pos = event.position()
+        rect = self._plot_rect()
+        sc = self.pkt["scale"]
+        if not rect.contains(pos): return
+
+        zoom_factor = 0.82 if event.angleDelta().y() > 0 else 1.22
+        mx, my = self._screen_to_data(pos, rect, sc)
+
+        new_xmin = mx - (mx - sc.x_min) * zoom_factor
+        new_xmax = mx + (sc.x_max - mx) * zoom_factor
+        new_ymin = my - (my - sc.y_min) * zoom_factor
+        new_ymax = my + (sc.y_max - my) * zoom_factor
+
+        # 과도한 줌/발산 방지
+        if (new_xmax - new_xmin) < 1e-3 or (new_xmax - new_xmin) > 1e5: return
+
+        sc.x_min, sc.x_max = new_xmin, new_xmax
+        sc.y_min, sc.y_max = new_ymin, new_ymax
+        self.update()
+
+        if self.on_view_changed:
+            xs = self.pkt["x"]
+            span_ratio = (new_xmax - new_xmin) / max(xs[-1] - xs[0], 1e-9)
+            # 화면 밖으로 확장되거나 2배 이상 깊이 확대 시 재샘플링 요청
+            need_re = (new_xmin < xs[0] or new_xmax > xs[-1] or span_ratio < 0.45)
+            self.on_view_changed(new_xmin, new_xmax, new_ymin, new_ymax, need_re)
+
+    @staticmethod
+    def _point_to_segment_dist(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
+        vx, vy = x2 - x1, y2 - y1
+        denom = vx * vx + vy * vy
+        if denom < 1e-12:
+            return math.hypot(px - x1, py - y1)
+        t = max(0.0, min(1.0, ((px - x1) * vx + (py - y1) * vy) / denom))
+        return math.hypot(px - (x1 + t * vx), py - (y1 + t * vy))
+
+    def _update_geogebra_hover_snap(self, pos: QPointF, rect: QRectF, sc: AScale):
+        self.hover_snap_info = None
+        if not self.pkt or not rect.contains(pos):
+            return
+
+        # 1순위: 화면에 표시된 특징점 (최초 호버 시 1회만 기호 복원 후 캐시)
+        best_d, best_kp = 18.0, None
+        for kp in self._visible_kps:
+            p_kp = self._data_to_screen(kp["x"], kp["y"], rect, sc)
+            d = math.hypot(pos.x() - p_kp.x(), pos.y() - p_kp.y())
+            if d < best_d:
+                best_d, best_kp = d, kp
+
+        if best_kp is not None:
+            lbl = best_kp["label"]
+            if not lbl:
+                lbl = f"({restore_exact_symbol(best_kp['x'])}, {restore_exact_symbol(best_kp['y'])})"
+                best_kp["label"] = lbl
+                if self.feature_filter._cache is not None:
+                    self.feature_filter._cache.fixed_labels[best_kp["cache_key"]] = lbl
+            self.hover_snap_info = {
+                "kind": "kp", "x": best_kp["x"], "y": best_kp["y"],
+                "label": f"{best_kp['name']} {lbl}", "color": best_kp["color"],
+            }
+            return
+
+        # 2순위: 주함수/보조함수 곡선 위 스냅
+        dx, _ = self._screen_to_data(pos, rect, sc)
+        curve_candidates = []
+        if self.show_f:
+            curve_candidates.append((self.pkt["eval_fn"](dx), "#ff7043" if self.dark_mode else "#e65100"))
+        if self.show_g and self.pkt.get("yg") is not None:
+            curve_candidates.append((self.pkt["eval_g_fn"](dx), "#26c6da" if self.dark_mode else "#00838f"))
+
+        best_cd, best_curve = 14.0, None
+        for yv, col in curve_candidates:
+            if math.isfinite(yv):
+                py = self._data_to_screen(dx, yv, rect, sc).y()
+                d = abs(pos.y() - py)
+                if d < best_cd:
+                    best_cd, best_curve = d, (yv, col)
+
+        if best_curve is not None:
+            yv, col = best_curve
+            self.hover_snap_info = {
+                "kind": "curve", "x": dx, "y": yv,
+                "label": f"({restore_exact_symbol(dx)}, {restore_exact_symbol(yv)})",
+                "color": col,
+            }
+            return
+
+        # 3순위: 점근선 · 주기 최대/중심/최소선 · 포락선
+        y_span = max(sc.y_max - sc.y_min, 1e-6)
+        dx_tol = 14.0 / max(rect.width(), 1.0) * (sc.x_max - sc.x_min)
+        best_gd, best_guide = 12.0, None
+
+        for item in self._guide_items:
+            kind = item["kind"]
+            if kind == "vline":
+                px = self._data_to_screen(item["x"], 0.0, rect, sc).x()
+                d = abs(pos.x() - px)
+                anchor = QPointF(px, pos.y())
+            elif kind == "hline":
+                py = self._data_to_screen(0.0, item["y"], rect, sc).y()
+                d = abs(pos.y() - py)
+                anchor = QPointF(pos.x(), py)
+            else:  # curve (사선/곡선 점근선, |x| 포락선 등)
+                xs, ys = item["xs"], item["ys"]
+                if len(xs) < 2:
+                    continue
+                lo = max(0, int(np.searchsorted(xs, dx - dx_tol)) - 1)
+                hi = min(len(xs) - 1, int(np.searchsorted(xs, dx + dx_tol)) + 1)
+                d = float("inf")
+                for i in range(lo, hi):
+                    y1, y2 = float(ys[i]), float(ys[i + 1])
+                    if not (math.isfinite(y1) and math.isfinite(y2)) or abs(y2 - y1) > y_span * 1.4:
+                        continue
+                    p1 = self._data_to_screen(float(xs[i]), y1, rect, sc)
+                    p2 = self._data_to_screen(float(xs[i + 1]), y2, rect, sc)
+                    d = min(d, self._point_to_segment_dist(pos.x(), pos.y(), p1.x(), p1.y(), p2.x(), p2.y()))
+                anchor = pos
+
+            if d < best_gd:
+                best_gd = d
+                best_guide = (anchor, item["label"], item["color"])
+
+        if best_guide is not None:
+            anchor, lbl, col = best_guide
+            self.hover_snap_info = {
+                "kind": "guide", "pt": anchor,
+                "label": lbl, "color": col,
+            }
+
+    def _draw_geogebra_hover(self, painter: QPainter, rect: QRectF, sc: AScale):
+        if not self.hover_snap_info:
+            return
+
+        info = self.hover_snap_info
+        kind = info["kind"]
+        lbl = info["label"]
+        col = QColor(info["color"])
+
+        if kind == "guide":
+            draw_pt = info["pt"]
+        else:
+            draw_pt = self._data_to_screen(info["x"], info["y"], rect, sc)
+            if not rect.contains(draw_pt):
+                return
+            r = 5.5 if kind == "kp" else 4.2
+            painter.setBrush(QBrush(col))
+            painter.setPen(QPen(QColor("#ffffff"), 1.5))
+            painter.drawEllipse(draw_pt, r, r)
+
+        font = QFont("Malgun Gothic", 8, QFont.Weight.Bold)
+        painter.setFont(font)
+        # 한글·π·√ 폭이 잘리지 않도록 fontMetrics로 실제 픽셀 폭 측정
+        lw = max(painter.fontMetrics().horizontalAdvance(lbl) + 18, 68)
+        lh = 22
+        bx = draw_pt.x() + 12
+        by = draw_pt.y() - lh - 6
+        if bx + lw > rect.right() - 4:
+            bx = draw_pt.x() - lw - 12
+        if by < rect.top() + 4:
+            by = draw_pt.y() + 12
+        bx = max(rect.left() + 4, min(rect.right() - lw - 4, bx))
+        by = max(rect.top() + 4, min(rect.bottom() - lh - 4, by))
+
+        box = QRectF(bx, by, lw, lh)
+        painter.setBrush(QBrush(QColor(15, 23, 42, 232) if self.dark_mode else QColor(255, 255, 255, 240)))
+        painter.setPen(QPen(col, 1.2))
+        painter.drawRoundedRect(box, 4, 4)
+        painter.setPen(QColor("#f1f5f9") if self.dark_mode else QColor("#0f172a"))
+        painter.drawText(box, Qt.AlignmentFlag.AlignCenter, lbl)
+
+    def _snap_x_for_integral(self, dx: float, pos: QPointF, rect: QRectF, sc: AScale) -> float:
+        """마우스 근처 14px 이내에 주요 특징점(절편·극값·변곡·교점)이 있으면 해당 x좌표에 자석 스냅"""
+        if not self.pkt:
+            return dx
+        best_x = dx
+        best_dist = 14.0
+        for kp in self.pkt.get("keypoints", []):
+            if not (sc.x_min <= kp["x"] <= sc.x_max):
+                continue
+            sx = self._data_to_screen(kp["x"], 0.0, rect, sc).x()
+            dist = abs(sx - pos.x())
+            if dist < best_dist:
+                best_dist = dist
+                best_x = float(kp["x"])
+        return best_x
+    def _handle_integral_click(self, dx: float, pos: QPointF, rect: QRectF, sc: AScale):
+        """정적분 모드 클릭 시: 1번째=a 고정, 2번째=b 고정 및 계산, 3번째=새 구간 시작"""
+        snapped_x = self._snap_x_for_integral(dx, pos, rect, sc)
+
+        # 클릭 위치와 더 가까운 곡선(f vs g) 자동 판별
+        if len(self.integral_anchors) == 0 or len(self.integral_anchors) >= 2:
+            d_f = abs(self._data_to_screen(snapped_x, self.pkt["eval_fn"](snapped_x), rect, sc).y() - pos.y()) if self.show_f else 1e9
+            d_g = abs(self._data_to_screen(snapped_x, self.pkt["eval_g_fn"](snapped_x), rect, sc).y() - pos.y()) if (self.show_g and self.pkt.get("yg") is not None) else 1e9
+            self.integral_target = "g" if (d_g < d_f and self.pkt.get("yg") is not None) else "f"
+            self.integral_anchors = [snapped_x]
+            self.integral_hover_x = snapped_x
+            self.integral_cached = None
+        else:
+            a = self.integral_anchors[0]
+            b = snapped_x
+            if abs(b - a) < 1e-6:
+                return
+            self.integral_anchors = [a, b]
+            self.integral_hover_x = None
+            lo, hi = (a, b) if a <= b else (b, a)
+            fn_int = self.pkt["integrate_g_fn"] if self.integral_target == "g" else self.pkt["integrate_fn"]
+            val = float(fn_int(lo, hi))
+            sym_val = restore_exact_symbol(val) if math.isfinite(val) else "NaN"
+            self.integral_cached = (val, sym_val)
+            self.int_a, self.int_b, self.int_val = lo, hi, val
+
+    def _draw_integral_area(self, painter: QPainter, rect: QRectF, sc: AScale):
+        """확정된 정적분 구간 [a, b] 또는 지정 중인 미리보기 구간을 빗금 음영 + 정확값 라벨로 렌더링"""
+        if not self.show_integral or not self.pkt:
+            return
+
+        if len(self.integral_anchors) == 2:
+            a, b = self.integral_anchors
+            is_preview = False
+        elif len(self.integral_anchors) == 1 and self.integral_hover_x is not None:
+            a, b = self.integral_anchors[0], self.integral_hover_x
+            is_preview = True
+        else:
+            a, b = self.int_a, self.int_b
+            is_preview = False
+
+        if abs(b - a) < 1e-6:
+            return
+        lo, hi = (a, b) if a <= b else (b, a)
+        ev_fn = self.pkt["eval_g_fn"] if self.integral_target == "g" else self.pkt["eval_fn"]
+        fn_int = self.pkt["integrate_g_fn"] if self.integral_target == "g" else self.pkt["integrate_fn"]
+
+        xs = np.linspace(lo, hi, 240)
+        poly = QPolygonF()
+        poly.append(self._data_to_screen(lo, 0.0, rect, sc))
+        valid_any = False
+        for xv in xs:
+            yv = ev_fn(float(xv))
+            if math.isfinite(yv):
+                poly.append(self._data_to_screen(float(xv), yv, rect, sc))
+                valid_any = True
+        poly.append(self._data_to_screen(hi, 0.0, rect, sc))
+        if not valid_any:
+            return
+
+        base_col = QColor("#00acc1") if self.integral_target == "g" else QColor("#f59e0b")
+        fill_col = QColor(base_col)
+        fill_col.setAlpha(45 if is_preview else 75)
+        painter.setBrush(QBrush(fill_col))
+        painter.setPen(QPen(base_col, 1.4, Qt.PenStyle.DashLine if is_preview else Qt.PenStyle.SolidLine))
+        painter.drawPolygon(poly)
+
+        # 양 끝점 수직 경계선 및 기호 좌표 표시
+        for edge_x in (lo, hi):
+            p0 = self._data_to_screen(edge_x, 0.0, rect, sc)
+            ey = ev_fn(edge_x)
+            if math.isfinite(ey):
+                p1 = self._data_to_screen(edge_x, ey, rect, sc)
+                painter.setPen(QPen(base_col, 1.2, Qt.PenStyle.DotLine))
+                painter.drawLine(p0, p1)
+            painter.setBrush(QBrush(base_col))
+            painter.setPen(QPen(QColor("#ffffff"), 1.0))
+            painter.drawEllipse(p0, 3.8, 3.8)
+
+        # 정적분 결과 배지 (미리보기일 때도 실시간 표시)
+        if not is_preview and self.integral_cached is not None:
+            val, sym_val = self.integral_cached
+        else:
+            val = float(fn_int(lo, hi))
+            sym_val = restore_exact_symbol(val) if math.isfinite(val) else "NaN"
+
+        a_lbl, b_lbl = restore_exact_symbol(lo), restore_exact_symbol(hi)
+        fn_nm = "g" if self.integral_target == "g" else "f"
+        text = f"∫_[{a_lbl}, {b_lbl}] {fn_nm}(x)dx = {sym_val}"
+        if math.isfinite(val) and sym_val != f"{val:.6f}":
+            text += f"  (≈ {val:.4f})"
+
+        mid_pt = self._data_to_screen(0.5 * (lo + hi), 0.0, rect, sc)
+        painter.setFont(QFont("Malgun Gothic", 9, QFont.Weight.Bold))
+        lw = max(len(text) * 7.2 + 20, 160)
+        bx = max(rect.left() + 8, min(rect.right() - lw - 8, mid_pt.x() - lw * 0.5))
+        by = max(rect.top() + 10, min(rect.bottom() - 34, mid_pt.y() - 32))
+        badge = QRectF(bx, by, lw, 24)
+        painter.setBrush(QBrush(QColor(15, 23, 42, 230) if self.dark_mode else QColor(255, 255, 255, 240)))
+        painter.setPen(QPen(base_col, 1.3))
+        painter.drawRoundedRect(badge, 5, 5)
+        painter.setPen(QColor("#fef3c7") if self.dark_mode else QColor("#78350f"))
+        painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, text)
+
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
 
-        bg_col = QColor("#181a1f") if self.dark_mode else QColor("#ffffff")
-        fg_col = QColor("#f3f4f6") if self.dark_mode else QColor("#111827")
-        painter.fillRect(self.rect(), bg_col)
+        bg = QColor("#1e2024") if self.dark_mode else QColor("#ffffff")
+        painter.fillRect(self.rect(), bg)
 
         if not self.pkt:
-            painter.setPen(QColor("#6b7280") if self.dark_mode else QColor("#9ca3af"))
-            painter.setFont(QFont("Malgun Gothic", 10))
-            painter.drawText(
-                self.rect(),
-                Qt.AlignmentFlag.AlignCenter,
-                "상단에서 수식을 입력한 뒤 [수식 분석 및 렌더링] 버튼을 눌러주세요.",
-            )
+            painter.setPen(QColor("#9aa0a6") if self.dark_mode else QColor("#5f6368"))
+            painter.setFont(QFont("Malgun Gothic", 12))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "수식을 입력하고 [분석 실행]을 눌러주세요.")
             return
 
-        rect = self._plot_rect()
         sc = self.pkt["scale"]
-        x_span = max(abs(sc.x_max - sc.x_min), 1.0)
-        y_span = max(abs(sc.y_max - sc.y_min), 1.0)
+        rect = self._plot_rect()
+        x_arr = self.pkt.get("x")
+        y_arr = self.pkt.get("y")
+        if x_arr is None or y_arr is None or len(x_arr) == 0:
+            return
+        dy_arr = self.pkt.get("dy")
+        yg_arr = self.pkt.get("yg")
+        dyg_arr = self.pkt.get("dyg")
 
-        # 1. 좌표축 및 그리드 렌더링
+        # 1. 격자 및 좌표축
         self._draw_grid_and_axes(painter, rect, sc)
 
         painter.save()
         painter.setClipRect(rect)
+        self._guide_items = []
+        self._visible_kps = []
 
-        # 2. 정적분 영역 채우기
-        if self.show_integral and len(self.int_xs) > 1:
-            self._draw_integral_area(painter, rect, sc, y_span)
+        # 2. 정적분 영역 (고정 [a, b]는 항상 유지 + 호버 시 색 변경 없이 정적분 값 배지만 표시)
+        if self.show_integral:
+            self._draw_integral_area(painter, rect, sc)
+            if self.hovered_pocket is not None:
+                self._update_and_draw_hovered_pocket(painter, rect, sc, self.hovered_pocket)
 
-        # 3. 점근선 레이어 (활성화된 함수별 분리 렌더링)
+        y_span = max(sc.y_max - sc.y_min, 1e-6)
+
+        # 3. 점근선 렌더링 (주함수/보조함수 대칭)
         if self.show_asymptotes:
             if self.show_f and self.analyze_f:
-                self._draw_asymptotes(painter, rect, sc, y_span, self.pkt.get("asymptotes_f", self.pkt["asymptotes"]), "#d62728")
-            if self.show_g and self.analyze_g and self.pkt["yg"] is not None:
+                self._draw_asymptotes(painter, rect, sc, y_span, self.pkt.get("asymptotes_f", self.pkt.get("asymptotes", [])))
+            if self.show_g and self.analyze_g and yg_arr is not None:
                 self._draw_asymptotes(painter, rect, sc, y_span, self.pkt.get("asymptotes_g", []), "#00897b")
-        
-        # 3-1. 두 곡선 사이 닫힌 영역 마우스 호버 하이라이트
-        if self.show_f and self.show_g and self.pkt.get("yg") is not None:
-            self._update_and_draw_hovered_pocket(painter, rect, sc)
-        
-        # 4. 함수 곡선 f(x), g(x) 및 활성화된 도함수
-        if self.show_f:
-            self._draw_curve(
-                painter, self.pkt["x"], self.pkt["y"], rect, sc, y_span, "#2196f3", 2.5, Qt.PenStyle.SolidLine
-            )
-            if self.show_derivative and self.analyze_f:
-                self._draw_curve(
-                    painter, self.pkt["x"], self.pkt["dy"], rect, sc, y_span, "#ff9800", 1.6, Qt.PenStyle.DashLine
-                )
-        if self.show_g and self.pkt["yg"] is not None:
-            self._draw_curve(
-                painter, self.pkt["x"], self.pkt["yg"], rect, sc, y_span, "#ab47bc", 2.0, Qt.PenStyle.DashDotLine
-            )
-            if self.show_derivative and self.analyze_g and self.pkt.get("dyg") is not None:
-                self._draw_curve(
-                    painter, self.pkt["x"], self.pkt["dyg"], rect, sc, y_span, "#00acc1", 1.6, Qt.PenStyle.DashLine
-                )
 
-        # 5. 심화정보 오버레이 (주기/진폭 하이라이트 + 특징점·교점)
+        # 4. 주함수와 보조함수를 완전히 동일한 루프로 렌더링
+        curves_map = self.pkt.get("curves", {})
+        curve_specs = [
+            ("f", self.show_f, self.analyze_f, "#ff7043" if self.dark_mode else "#e65100", "#fbbf24", 2.4),
+            ("g", self.show_g, self.analyze_g, "#26c6da" if self.dark_mode else "#00838f", "#67e8f9", 2.0),
+        ]
+        for key, is_vis, is_ana, main_col, deriv_col, stroke_w in curve_specs:
+            c = curves_map.get(key)
+            if not is_vis or c is None:
+                continue
+            self._draw_curve(painter, x_arr, c["y"], rect, sc, y_span, main_col, stroke_w, Qt.PenStyle.SolidLine)
+            if self.show_derivative and is_ana and c.get("dy") is not None:
+                self._draw_curve(painter, x_arr, c["dy"], rect, sc, y_span, deriv_col, 1.8, Qt.PenStyle.DashLine)
+
+        # 4-1. 조건부(Piecewise/Restrict) 함수 경계점 마커 (닫힌 점 ● / 열린 점 ○)
+        for key, is_vis, col_hex in (("f", self.show_f, "#ff7043"), ("g", self.show_g, "#26c6da")):
+            if not is_vis:
+                continue
+            for ep in self.pkt.get(f"endpoints_{key}", []):
+                pt = self._data_to_screen(ep["x"], ep["y"], rect, sc)
+                if not rect.contains(pt):
+                    continue
+                edge_col = QColor(col_hex)
+                if ep["closed"]:
+                    painter.setBrush(QBrush(edge_col))
+                    painter.setPen(QPen(QColor("#ffffff"), 1.2))
+                else:
+                    painter.setBrush(QBrush(QColor("#1e2024") if self.dark_mode else QColor("#ffffff")))
+                    painter.setPen(QPen(edge_col, 2.0))
+                painter.drawEllipse(pt, 4.5, 4.5)
+
+        # 5. 주기 · 최댓값/최솟값(포락선) 방정식 오버레이
+        if self.show_extrema_eq:
+            self._draw_period_and_envelope_overlay(painter, rect, sc)
+
+        # 6. PIP 메인 기하 오버레이 (활성 저택에 완전 위임)
+        if self.pip_active and self.pkt is not None:
+            ctx = self._build_pip_context()
+            self.active_mension.render_overlay(self, painter, rect, sc, y_span, ctx)
+
+        # 7. 핵심 특징점 마커 & 지능형 겹침 방지 라벨
         if self.show_keypoints:
-            if self.show_f and self.analyze_f:
-                self._draw_period_and_envelope_overlay(painter, rect, sc, y_span, target="f")
-            if self.show_g and self.analyze_g and self.pkt["yg"] is not None:
-                self._draw_period_and_envelope_overlay(painter, rect, sc, y_span, target="g")
+            self._draw_keypoints(painter, rect, sc)
 
-            active_kps = []
-            if self.show_f and self.analyze_f:
-                active_kps.extend(self.pkt.get("keypoints_f", self.pkt["keypoints"]))
-            if self.show_g and self.analyze_g and self.pkt["yg"] is not None:
-                active_kps.extend(self.pkt.get("keypoints_g", []))
-            if self.show_f and self.show_g and self.pkt["yg"] is not None and (self.analyze_f or self.analyze_g):
-                active_kps.extend(self.pkt.get("intersections", []))
-
-            self._draw_keypoints(painter, rect, sc, active_kps)
-
-        # 6. 10대 파생함수 메인 캔버스 기하 오버레이
-        if self.show_pip:
-            self._render_active_pip_mode(painter, rect, sc, y_span)
+        # 8. 지오지브라 스타일 마우스 스냅 좌표 배지
+        if self.hover_pos is not None:
+            self._draw_geogebra_hover(painter, rect, sc)
 
         painter.restore()
 
-        # 7. 외곽 테두리, HUD, 범례, 하단 도움말/좌표
-        border_col = QColor("#4b5563") if self.dark_mode else QColor("#333333")
-        painter.setPen(QPen(border_col, 1.2))
+        # 9. 외곽 프레임 및 상단 범례(함수식·도함수·주기·비율 잠금)
+        painter.setPen(QPen(QColor("#3c4043") if self.dark_mode else QColor("#cbd5e1"), 1.2))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRect(rect)
-
-        if self.show_integral:
-            self._draw_integral_info_box(painter, rect)
         self._draw_legend_box(painter, rect)
 
-        painter.setPen(QColor("#9ca3af") if self.dark_mode else QColor("#4b5563"))
-        painter.setFont(QFont("Malgun Gothic", 8))
-        painter.drawText(
-          QRectF(rect.left(), rect.bottom() + 24, rect.width() - 220, 20),
-          Qt.AlignmentFlag.AlignLeft,
-          "조작: 드래그(상하좌우 이동) | 휠(줌) | Shift+클릭(기준점 t)", )
+    def _update_and_draw_hovered_pocket(self, painter: QPainter, rect: QRectF, sc: AScale, pocket):
+        if self.hover_pos is None or self.hover_snap_info is not None:
+            return
+        a, b = pocket
+        if abs(b - a) < 1e-6:
+            return
+
+        has_g = self.show_g and self.pkt.get("yg") is not None
+        # 클릭으로 확정해 둔 [a, b]와 같은 구간이면 기존 배지와 겹치지 않게 생략
+        if (
+            not has_g
+            and len(self.integral_anchors) == 2
+            and abs(min(self.integral_anchors) - a) < 1e-3
+            and abs(max(self.integral_anchors) - b) < 1e-3
+        ):
+            return
+
+        dx, dy = self._screen_to_data(self.hover_pos, rect, sc)
+        fy_cur = self.pkt["eval_fn"](dx)
+        gy_cur = self.pkt["eval_g_fn"](dx) if has_g else 0.0
+        if not (math.isfinite(fy_cur) and math.isfinite(gy_cur)):
+            return
+        lo_y, hi_y = sorted((fy_cur, gy_cur))
+        if not (lo_y <= dy <= hi_y):
+            return
+
+        cache_key = (round(a, 6), round(b, 6), has_g)
+        if cache_key not in self._pocket_int_cache:
+            val_f = float(self.pkt["integrate_fn"](a, b))
+            val = (val_f - float(self.pkt["integrate_g_fn"](a, b))) if has_g else val_f
+            sym_val = restore_exact_symbol(val) if math.isfinite(val) else "NaN"
+            self._pocket_int_cache[cache_key] = (val, sym_val)
+        val, sym_val = self._pocket_int_cache[cache_key]
+
+        iv = (self.pkt.get("meta1") or {}).get("indep_var", "x")
+        a_lbl, b_lbl = restore_exact_symbol(a), restore_exact_symbol(b)
+        expr_lbl = f"f({iv}) - g({iv})" if has_g else f"f({iv})"
+        text = f"∫_[{a_lbl}, {b_lbl}] {expr_lbl}d{iv} = {sym_val}"
+        if math.isfinite(val) and sym_val != f"{val:.6f}":
+            text += f"  (≈ {val:.4f})"
+
+        font = QFont("Malgun Gothic", 9, QFont.Weight.Bold)
+        painter.setFont(font)
+        lw = max(painter.fontMetrics().horizontalAdvance(text) + 22, 160)
+        lh = 24
+        bx = max(rect.left() + 8, min(rect.right() - lw - 8, self.hover_pos.x() + 12))
+        by = max(rect.top() + 8, min(rect.bottom() - lh - 8, self.hover_pos.y() - lh - 8))
+        badge = QRectF(bx, by, lw, lh)
+
+        border_col = QColor("#00acc1") if has_g else QColor("#f59e0b")
+        painter.setBrush(QBrush(QColor(15, 23, 42, 232) if self.dark_mode else QColor(255, 255, 255, 240)))
+        painter.setPen(QPen(border_col, 1.3))
+        painter.drawRoundedRect(badge, 5, 5)
+        painter.setPen(QColor("#fef3c7") if self.dark_mode else QColor("#78350f"))
+        painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, text)
 
     def _draw_grid_and_axes(self, painter: QPainter, rect: QRectF, sc: AScale):
+        grid_col = QColor("#2f333a") if self.dark_mode else QColor("#e5e7eb")
+        axis_col = QColor("#9ca3af") if self.dark_mode else QColor("#1f2937")
+        text_col = QColor("#cbd5e1") if self.dark_mode else QColor("#374151")
+
+        # X축 눈금 (π 모드 자동 감지 적용)
         painter.setFont(QFont("Consolas", 8))
-        x_step = sc.x_tick_step if sc.x_tick_step > 0 else (sc.x_max - sc.x_min) / 8.0
-        y_step = sc.y_tick_step if sc.y_tick_step > 0 else (sc.y_max - sc.y_min) / 8.0
-
-        grid_col = QColor("#2d3139") if self.dark_mode else QColor("#e5e7eb")
-        text_col = QColor("#9ca3af") if self.dark_mode else QColor("#4b5563")
-        axis_col = QColor("#d1d5db") if self.dark_mode else QColor("#111827")
-
-        grid_pen = QPen(grid_col, 1.0, Qt.PenStyle.DotLine)
-
-        start_kx = math.ceil(sc.x_min / x_step)
-        end_kx = math.floor(sc.x_max / x_step)
-        for k in range(start_kx, end_kx + 1):
-            xv = k * x_step
-            pt = self._data_to_screen(xv, 0, rect, sc)
-            painter.setPen(grid_pen)
-            painter.drawLine(QPointF(pt.x(), rect.top()), QPointF(pt.x(), rect.bottom()))
-
-            painter.setPen(text_col)
-            lbl = format_pi_tick(xv) if sc.resolved_pi_x else (f"{xv:.3g}" if abs(xv) > 1e-9 else "0")
-            painter.drawText(
-                QRectF(pt.x() - 32, rect.bottom() + 4, 64, 18),
-                Qt.AlignmentFlag.AlignCenter,
-                lbl,
-            )
-
-        if self.symlog_y:
-            y_ticks = [0.0]
-            for exp in range(-1, 5):
-                val = 0.5 * (10 ** exp)
-                if val <= sc.y_max:
-                    y_ticks.append(val)
-                if -val >= sc.y_min:
-                    y_ticks.append(-val)
+        if sc.resolved_pi_x:
+            # π/2 또는 π 간격 선택
+            span = sc.x_max - sc.x_min
+            step = math.pi / 2.0 if span <= 4.5 * math.pi else math.pi
+            start_k = math.ceil(sc.x_min / step)
+            end_k = math.floor(sc.x_max / step)
+            for k in range(start_k, end_k + 1):
+                xv = k * step
+                px = self._data_to_screen(xv, 0, rect, sc).x()
+                painter.setPen(QPen(grid_col, 1.0))
+                painter.drawLine(QPointF(px, rect.top()), QPointF(px, rect.bottom()))
+                painter.setPen(text_col)
+                painter.drawText(QRectF(px - 28, rect.bottom() + 4, 56, 18), Qt.AlignmentFlag.AlignCenter, format_pi_tick(xv))
         else:
-            start_ky = math.ceil(sc.y_min / y_step)
-            end_ky = math.floor(sc.y_max / y_step)
-            y_ticks = [k * y_step for k in range(start_ky, end_ky + 1)]
+            x_step = max(sc.x_tick_step, 1e-4)
+            start_kx = math.ceil(sc.x_min / x_step)
+            end_kx = math.floor(sc.x_max / x_step)
+            for k in range(start_kx, end_kx + 1):
+                xv = k * x_step
+                px = self._data_to_screen(xv, 0, rect, sc).x()
+                painter.setPen(QPen(grid_col, 1.0))
+                painter.drawLine(QPointF(px, rect.top()), QPointF(px, rect.bottom()))
+                painter.setPen(text_col)
+                lbl = f"{0.0 if abs(xv) < 1e-9 else xv:.3g}"
+                painter.drawText(QRectF(px - 26, rect.bottom() + 4, 52, 18), Qt.AlignmentFlag.AlignCenter, lbl)
 
-        for yv in y_ticks:
-            pt = self._data_to_screen(0, yv, rect, sc)
-            painter.setPen(grid_pen)
-            painter.drawLine(QPointF(rect.left(), pt.y()), QPointF(rect.right(), pt.y()))
-
+        # Y축 눈금
+        y_step = max(sc.y_tick_step, 1e-4)
+        start_ky = math.ceil(sc.y_min / y_step)
+        end_ky = math.floor(sc.y_max / y_step)
+        for k in range(start_ky, end_ky + 1):
+            yv = k * y_step
+            py = self._data_to_screen(0, yv, rect, sc).y()
+            painter.setPen(QPen(grid_col, 1.0))
+            painter.drawLine(QPointF(rect.left(), py), QPointF(rect.right(), py))
             painter.setPen(text_col)
-            lbl = f"{yv:.3g}" if abs(yv) > 1e-9 else "0"
-            painter.drawText(
-                QRectF(4, pt.y() - 9, self.margin_left - 10, 18),
-                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                lbl,
-            )
+            lbl = f"{0.0 if abs(yv) < 1e-9 else yv:.3g}"
+            painter.drawText(QRectF(4, py - 9, self.margin_left - 10, 18), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, lbl)
 
-        painter.setPen(QPen(axis_col, 1.2))
-        if sc.x_min <= 0 <= sc.x_max:
-            p0 = self._data_to_screen(0, 0, rect, sc)
-            painter.drawLine(QPointF(p0.x(), rect.top()), QPointF(p0.x(), rect.bottom()))
+        # 주 축선 (x=0, y=0)
+        painter.setPen(QPen(axis_col, 1.6))
         if sc.y_min <= 0 <= sc.y_max:
-            p0 = self._data_to_screen(0, 0, rect, sc)
-            painter.drawLine(QPointF(rect.left(), p0.y()), QPointF(rect.right(), p0.y()))
-        
-        m1 = self.pkt.get("meta1")
-        iv = m1["indep_var"] if m1 else "x"
-        dv = m1["dep_var"] if m1 else "y"
-        painter.setPen(axis_col)
-        painter.setFont(QFont("Consolas", 9, QFont.Weight.Bold))
-        painter.drawText(QRectF(rect.right() + 6, rect.bottom() - 10, 20, 20), Qt.AlignmentFlag.AlignLeft, iv)
-        painter.drawText(QRectF(rect.left() - 24, rect.top() - 20, 20, 18), Qt.AlignmentFlag.AlignRight, dv)
+            y0 = self._data_to_screen(0, 0, rect, sc).y()
+            painter.drawLine(QPointF(rect.left(), y0), QPointF(rect.right(), y0))
+        if sc.x_min <= 0 <= sc.x_max:
+            x0 = self._data_to_screen(0, 0, rect, sc).x()
+            painter.drawLine(QPointF(x0, rect.top()), QPointF(x0, rect.bottom()))
 
-    def _draw_curve(self, painter: QPainter, xs, ys, rect: QRectF, sc: AScale, jump_span, color_hex, width, style):
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        pen = QPen(QColor(color_hex), width, style)
-        painter.setPen(pen)
+        # 주함수(함수 1)의 변수명을 축 끝 라벨로 동적 출력
+        m1 = self.pkt.get("meta1") if self.pkt else None
+        x_var = m1["indep_var"] if m1 else "x"
+        y_var = m1["dep_var"] if m1 else "y"
+        painter.setPen(axis_col)
+        painter.setFont(QFont("Consolas", 11, QFont.Weight.Bold | QFont.Weight.Normal))
+        if sc.y_min <= 0 <= sc.y_max:
+            y0 = self._data_to_screen(0, 0, rect, sc).y()
+            painter.drawText(QRectF(rect.right() - 20, y0 - 22, 18, 18), Qt.AlignmentFlag.AlignRight, x_var)
+        if sc.x_min <= 0 <= sc.x_max:
+            x0 = self._data_to_screen(0, 0, rect, sc).x()
+            painter.drawText(QRectF(x0 + 6, rect.top() + 2, 18, 18), Qt.AlignmentFlag.AlignLeft, y_var)
+
+    def _draw_curve(self, painter: QPainter, xs, ys, rect: QRectF, sc: AScale, jump_span, color_hex, width, style=Qt.PenStyle.SolidLine):
         path = QPainterPath()
         pen_down = False
         prev_y = None
-        limit_y = max(abs(sc.y_min), abs(sc.y_max)) * 12
+        prev_x = None
+        # 수직 점근선(type 0) x좌표 목록 수집 → 점근선 가로지를 때 펜 떼기
+        disc_xs = [ep["x"] for ep in self.pkt.get("endpoints_f", [])] + [ep["x"] for ep in self.pkt.get("endpoints_g", [])]
+        for a in self.pkt.get("asymptotes_f", []) + self.pkt.get("asymptotes_g", []):
+            if a.get("confirmed") and a.get("type") == 0:
+                disc_xs.append(float(a["value"]))
 
-        for xv, yv in zip(xs, ys):
-            if not math.isfinite(xv) or not math.isfinite(yv) or (not self.symlog_y and abs(yv) > limit_y):
+        for x, y in zip(xs, ys):
+            if not math.isfinite(y) or abs(y) > 1e6:
                 pen_down = False
                 prev_y = None
+                prev_x = None
                 continue
-            if not self.symlog_y and prev_y is not None and abs(yv - prev_y) > jump_span * 1.5:
+            crossed_asymp = (prev_x is not None and any((prev_x <= dx <= x or x <= dx <= prev_x) for dx in disc_xs))
+            if prev_y is not None and (crossed_asymp or abs(y - prev_y) > jump_span * 1.4):
                 pen_down = False
-
-            pt = self._data_to_screen(xv, yv, rect, sc)
+            pt = self._data_to_screen(x, y, rect, sc)
             if not pen_down:
                 path.moveTo(pt)
                 pen_down = True
             else:
                 path.lineTo(pt)
-            prev_y = yv
-
+            prev_y = y
+            prev_x = x
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor(color_hex), width, style))
         painter.drawPath(path)
 
-    def _draw_integral_area(self, painter: QPainter, rect: QRectF, sc: AScale, y_span):
-        is_forward = self.int_a <= self.int_b
-        fill_color = QColor("#2ca02c") if is_forward else QColor("#d62728")
-        fill_color.setAlpha(65)
-        painter.setBrush(QBrush(fill_color))
-        painter.setPen(Qt.PenStyle.NoPen)
+    def _draw_asymptotes(self, painter: QPainter, rect: QRectF, sc: AScale, y_span, asymp_list, color_override=None):
+        m1 = self.pkt.get("meta1") if self.pkt else None
+        x_var = m1["indep_var"] if m1 else "x"
+        y_var = m1["dep_var"] if m1 else "y"
+        type_names = {0: "수직 점근선", 1: "수평 점근선", 2: "사선 점근선", 3: "곡선 점근선"}
 
-        y0_screen = self._data_to_screen(0, 0, rect, sc).y()
-        seg_pts = []
-        prev_y = None
-
-        def flush_segment(pts):
-            if len(pts) < 2:
-                return
-            poly = QPolygonF()
-            poly.append(QPointF(pts[0].x(), y0_screen))
-            for p in pts:
-                poly.append(p)
-            poly.append(QPointF(pts[-1].x(), y0_screen))
-            painter.drawPolygon(poly)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-
-        for xv, yv in zip(self.int_xs, self.int_ys):
-            if not math.isfinite(yv) or (not self.symlog_y and prev_y is not None and abs(yv - prev_y) > y_span * 1.5):
-                flush_segment(seg_pts)
-                seg_pts = []
-                prev_y = None
-                if not math.isfinite(yv):
-                    continue
-            seg_pts.append(self._data_to_screen(xv, yv, rect, sc))
-            prev_y = yv
-        flush_segment(seg_pts)
-
-        pa = self._data_to_screen(self.int_a, 0, rect, sc)
-        pb = self._data_to_screen(self.int_b, 0, rect, sc)
-        painter.setPen(QPen(QColor("#2ca02c"), 1.3, Qt.PenStyle.DashDotLine))
-        painter.drawLine(QPointF(pa.x(), rect.top()), QPointF(pa.x(), rect.bottom()))
-        painter.setPen(QPen(QColor("#d62728"), 1.3, Qt.PenStyle.DashDotLine))
-        painter.drawLine(QPointF(pb.x(), rect.top()), QPointF(pb.x(), rect.bottom()))
-
-        for asymp in self.pkt["asymptotes"]:
-            if not asymp["confirmed"]:
-                continue
-            a_type = asymp["type"]
-            if a_type == 0:
-                pt = self._data_to_screen(asymp["value"], 0, rect, sc)
-                painter.setPen(QPen(QColor("#d62728"), 1.5, Qt.PenStyle.DotLine))
-                painter.drawLine(QPointF(pt.x(), rect.top()), QPointF(pt.x(), rect.bottom()))
-            elif a_type == 1:
-                pt = self._data_to_screen(0, asymp["value"], rect, sc)
-                painter.setPen(QPen(QColor("#8c564b"), 1.5, Qt.PenStyle.DotLine))
-                painter.drawLine(QPointF(rect.left(), pt.y()), QPointF(rect.right(), pt.y()))
-            elif asymp["curve_y"] is not None:
-                self._draw_curve(
-                    painter, self.pkt["x"], asymp["curve_y"], rect, sc, y_span, "#8c564b", 1.5, Qt.PenStyle.DotLine
-                )
-
-    def _update_and_draw_hovered_pocket(self, painter: QPainter, rect: QRectF, sc: AScale):
-        if not self.hover_pos or not rect.contains(self.hover_pos) or self.is_panning:
-            self.hovered_pocket = None
-            return
-
-        ix_list = sorted(self.pkt.get("intersections", []), key=lambda p: p["x"])
-        if len(ix_list) < 2:
-            self.hovered_pocket = None
-            return
-
-        hx, hy = self._screen_to_data(self.hover_pos, rect, sc)
-
-        # 1. 커서 X좌표가 속한 인접 교점 구간 [x0, x1] 탐색
-        target_bounds = None
-        for k in range(len(ix_list) - 1):
-            x0, x1 = ix_list[k]["x"], ix_list[k + 1]["x"]
-            if (x1 - x0) > 1e-5 and x0 <= hx <= x1:
-                target_bounds = (x0, x1)
-                break
-
-        if target_bounds is None:
-            self.hovered_pocket = None
-            return
-
-        # 2. 커서 Y좌표가 실제로 두 곡선 f(hx)와 g(hx) 사이에 있는지 판정
-        fy = self.pkt["eval_fn"](hx)
-        gy = self.pkt["eval_g_fn"](hx)
-        if not (math.isfinite(fy) and math.isfinite(gy)):
-            self.hovered_pocket = None
-            return
-
-        lo_y, hi_y = (fy, gy) if fy <= gy else (gy, fy)
-        if not (lo_y <= hy <= hi_y):
-            self.hovered_pocket = None
-            return
-
-        x0, x1 = target_bounds
-
-        # 3. 구간 내부에 수직 점근선(불연속점)이 끼어 있으면 닫힌 영역이 아니므로 제외
-        for asymp in self.pkt.get("asymptotes_f", []) + self.pkt.get("asymptotes_g", []):
-            if asymp["confirmed"] and asymp["type"] == 0:
-                if x0 < asymp["value"] < x1:
-                    self.hovered_pocket = None
-                    return
-
-        # 4. 캐시 미스 시에만 C 심프슨 1/3 적분 및 샘플링 수행
-        if self.hovered_pocket is None or self.hovered_pocket["bounds"] != target_bounds:
-            int_f = self.pkt["integrate_fn"](x0, x1)
-            int_g = self.pkt["integrate_g_fn"](x0, x1)
-            if not (math.isfinite(int_f) and math.isfinite(int_g)):
-                self.hovered_pocket = None
-                return
-
-            area = abs(int_f - int_g)
-            
-            self.hovered_pocket = {
-                "bounds": target_bounds,
-                "area": area,
-                "sym": restore_exact_symbol(area),
-                "x0_sym": restore_exact_symbol(x0),
-                "x1_sym": restore_exact_symbol(x1),
-            }
-
-        hp = self.hovered_pocket
-
-        # 5. 커서 근처 플로팅 넓이 배지 출력
-        area_val = hp["area"]
-        sym_str = hp["sym"]
-        range_line = f"정적분 구간: [{hp['x0_sym']}, {hp['x1_sym']}]"
-        area_line = (
-            f"∫ |f - g| dx = {sym_str}  (≈ {area_val:.6f})"
-            if not re.fullmatch(r"-?\d+\.\d+", sym_str)
-            else f"∫ |f - g| dx = {area_val:.6f}"
-        )
-        badge_w = max(len(area_line) * 7.5 + 24, 195)
-        badge_h = 46
-        bx = min(self.hover_pos.x() + 16, rect.right() - badge_w - 8)
-        by = max(self.hover_pos.y() - badge_h - 12, rect.top() + 8)
-        badge = QRectF(bx, by, badge_w, badge_h)
-
-        bg = QColor(24, 34, 32, 240) if self.dark_mode else QColor(255, 255, 255, 242)
-        fg = QColor("#ecfdf5") if self.dark_mode else QColor("#064e3b")
-        painter.setBrush(QBrush(bg))
-        painter.setPen(QPen(QColor("#10b981"), 1.4))
-        painter.drawRoundedRect(badge, 6, 6)
-
-        painter.setPen(fg)
-        painter.setFont(QFont("Malgun Gothic", 8, QFont.Weight.Bold))
-        painter.drawText(
-            badge.adjusted(10, 5, -10, -5),
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            f"{range_line}\n{area_line}",
-        )
-        painter.setBrush(Qt.BrushStyle.NoBrush)  # 다음 순서인 _draw_curve가 곡선 내부를 채우지 않도록 초기화
-        
-    def _compute_period_visual_meta(self, target="f"):
-        if target == "g":
-            T = float(self.pkt.get("period_val_g", float("nan")))
-            T_lbl = self.pkt.get("period_label_g", f"{T:.3g}")
-            eval_fn = self.pkt.get("eval_g_fn")
-        else:
-            T = float(self.pkt.get("period_val_f", self.pkt.get("period_val", float("nan"))))
-            T_lbl = self.pkt.get("period_label_f", self.pkt.get("period_label", f"{T:.3g}"))
-            eval_fn = self.pkt.get("eval_fn")
-
-        if eval_fn is None or not math.isfinite(T) or T <= 1e-6:
-            return None
-
-        ts = np.linspace(0.0, T, 400)
-        ys = np.array([eval_fn(float(v)) for v in ts], dtype=float)
-        valid = ys[np.isfinite(ys)]
-        if len(valid) < 10:
-            return None
-
-        y_max_p = float(np.max(valid))
-        y_min_p = float(np.min(valid))
-        y_mid = 0.5 * (y_max_p + y_min_p)
-
-        sc = self.pkt["scale"]
-        view_mid = 0.5 * (sc.x_min + sc.x_max)
-        scan_x = np.linspace(view_mid - T, view_mid + T, 500)
-        scan_y = np.array([eval_fn(float(v)) for v in scan_x], dtype=float)
-
-        t0 = None
-        for i in range(len(scan_x) - 1):
-            d1, d2 = scan_y[i] - y_mid, scan_y[i + 1] - y_mid
-            if math.isfinite(d1) and math.isfinite(d2) and d1 * d2 <= 0:
-                cand = 0.5 * (scan_x[i] + scan_x[i + 1])
-                snap = round(cand * 10.0) / 10.0
-                if abs(cand - snap) < 1e-3:
-                    cand = snap
-                if sc.x_min <= cand and cand + T <= sc.x_max:
-                    t0 = cand
-                    break
-        if t0 is None:
-            t0 = max(sc.x_min, view_mid - 0.5 * T)
-
-        return {
-            "T": T,
-            "T_label": T_lbl,
-            "t0": t0,
-            "t1": t0 + T,
-            "y_max": y_max_p,
-            "y_min": y_min_p,
-            "y_mid": y_mid,
-            "eval_fn": eval_fn,
-        }
-
-    def _draw_period_and_envelope_overlay(self, painter: QPainter, rect: QRectF, sc: AScale, y_span, target="f"):
-        pmeta = self._compute_period_visual_meta(target)
-        if not pmeta:
-            return
-
-        y_max_p, y_min_p, y_mid = pmeta["y_max"], pmeta["y_min"], pmeta["y_mid"]
-        t0, t1 = pmeta["t0"], pmeta["t1"]
-
-        for yv, col_hex, style in (
-            (y_max_p, "#ef4444", Qt.PenStyle.DotLine),
-            (y_mid,   "#6b7280", Qt.PenStyle.DashLine),
-            (y_min_p, "#22c55e", Qt.PenStyle.DotLine),
-        ):
-            if sc.y_min <= yv <= sc.y_max:
-                py = self._data_to_screen(0, yv, rect, sc).y()
-                painter.setPen(QPen(QColor(col_hex), 1.3, style))
-                painter.drawLine(QPointF(rect.left(), py), QPointF(rect.right(), py))
-
-        hx = np.linspace(t0, t1, 320)
-        hy = np.array([pmeta["eval_fn"](float(v)) for v in hx], dtype=float)
-        hi_color = "#ff5722" if target == "f" else "#e91e63"
-        self._draw_curve(painter, hx, hy, rect, sc, y_span, hi_color, 3.8, Qt.PenStyle.SolidLine)
-
-        p_start = self._data_to_screen(t0, y_mid, rect, sc)
-        p_end = self._data_to_screen(t1, y_mid, rect, sc)
-        purple = QColor("#a855f7") if self.dark_mode else QColor("#8b008b")
-
-        painter.setPen(QPen(purple, 1.3, Qt.PenStyle.DashLine))
-        painter.drawLine(p_start, QPointF(p_start.x(), rect.bottom()))
-        painter.drawLine(p_end, QPointF(p_end.x(), rect.bottom()))
-
-        painter.setPen(QPen(purple, 2.2))
-        painter.drawLine(p_start, p_end)
-        for tip_x, dir_s in ((p_start.x(), 1), (p_end.x(), -1)):
-            painter.drawPolygon(QPolygonF([
-                QPointF(tip_x, p_start.y()),
-                QPointF(tip_x + dir_s * 8, p_start.y() - 4),
-                QPointF(tip_x + dir_s * 8, p_start.y() + 4),
-            ]))
-        painter.setBrush(QBrush(purple))
-        painter.drawEllipse(p_start, 4.5, 4.5)
-        painter.drawEllipse(p_end, 4.5, 4.5)
-
-        mid_x = 0.5 * (p_start.x() + p_end.x())
-        badge = QRectF(mid_x - 62, p_start.y() - 28, 124, 22)
-        painter.setBrush(QBrush(QColor("#1e1e24") if self.dark_mode else QColor("#ffffff")))
-        painter.setPen(QPen(purple, 1.5))
-        painter.drawRoundedRect(badge, 5, 5)
-        painter.setFont(QFont("Malgun Gothic", 8, QFont.Weight.Bold))
-        prefix = "g" if target == "g" else "f"
-        painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, f"T({prefix}) = {pmeta['T_label']}")
-
-    def _draw_secant_overlay(self, painter: QPainter, rect: QRectF, sc: AScale, y_span):
-        if not self.secant_pts:
-            return
-        for sx, sy in self.secant_pts:
-            pt = self._data_to_screen(sx, sy, rect, sc)
-            painter.setBrush(QBrush(QColor("#e91e63")))
-            painter.setPen(QPen(QColor("#ffffff"), 1.5))
-            painter.drawEllipse(pt, 5.5, 5.5)
-
-        if len(self.secant_pts) == 2:
-            (x1, y1), (x2, y2) = self.secant_pts
-            if abs(x2 - x1) > 1e-9:
-                m = (y2 - y1) / (x2 - x1)
-                c = y1 - m * x1
-                sec_y = m * self.pkt["x"] + c
-                self._draw_curve(
-                    painter, self.pkt["x"], sec_y, rect, sc, y_span, "#e91e63", 1.8, Qt.PenStyle.DashDotLine
-                )
-
-    def _draw_integral_info_box(self, painter: QPainter, rect: QRectF):
-        box = QRectF(rect.left() + 12, rect.top() + 12, 245, 52)
-        bg = QColor(30, 45, 35, 235) if self.dark_mode else QColor(240, 249, 240, 235)
-        fg = QColor("#e5e7eb") if self.dark_mode else QColor("#111827")
-        border_col = QColor("#d62728") if self.is_improper_integral else QColor("#2ca02c")
-
-        painter.setBrush(QBrush(bg))
-        painter.setPen(QPen(border_col, 1.2))
-        painter.drawRoundedRect(box, 6, 6)
-
-        painter.setPen(fg)
-        painter.setFont(QFont("Malgun Gothic", 9, QFont.Weight.Bold))
-        res_str = "특이 적분 (구간 내 불연속점 포함)" if self.is_improper_integral else f"심프슨 1/3 결과: {self.int_val:.6f}"
-        txt = f"정적분 구간: [{self.int_a:.2f}, {self.int_b:.2f}]\n{res_str}"
-        painter.drawText(
-            box.adjusted(10, 6, -10, -6),
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            txt,
-        )
-        
-    def _draw_asymptotes(self, painter: QPainter, rect: QRectF, sc: AScale, y_span, asymp_list, v_color="#d62728"):
-        painter.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
         for asymp in asymp_list:
             if not asymp["confirmed"]:
                 continue
             a_type = asymp["type"]
-            eq_lbl = asymp["equation"]
-            if a_type == 0:
-                pt = self._data_to_screen(asymp["value"], 0, rect, sc)
-                if rect.left() <= pt.x() <= rect.right():
-                    painter.setPen(QPen(QColor(v_color), 1.5, Qt.PenStyle.DotLine))
-                    painter.drawLine(QPointF(pt.x(), rect.top()), QPointF(pt.x(), rect.bottom()))
-                    painter.drawText(QRectF(pt.x() + 4, rect.top() + 8, 95, 16), Qt.AlignmentFlag.AlignLeft, eq_lbl)
-            elif a_type == 1:
-                pt = self._data_to_screen(0, asymp["value"], rect, sc)
-                if rect.top() <= pt.y() <= rect.bottom():
-                    painter.setPen(QPen(QColor("#8c564b"), 1.5, Qt.PenStyle.DotLine))
-                    painter.drawLine(QPointF(rect.left(), pt.y()), QPointF(rect.right(), pt.y()))
-                    painter.drawText(QRectF(rect.left() + 8, pt.y() - 18, 105, 16), Qt.AlignmentFlag.AlignLeft, eq_lbl)
-            elif asymp["curve_y"] is not None:
-                self._draw_curve(
-                    painter, self.pkt["x"], asymp["curve_y"], rect, sc, y_span, "#8c564b", 1.5, Qt.PenStyle.DotLine
-                )
+            eq = asymp["equation"]
+            tag = type_names.get(a_type, "점근선")
 
-    def _draw_keypoints(self, painter: QPainter, rect: QRectF, sc: AScale, kp_list):
-        painter.setFont(QFont("Malgun Gothic", 8, QFont.Weight.Bold))
-        r = 5.2
-        placed_boxes = []
-        p0 = self._data_to_screen(0, 0, rect, sc)
+            if a_type == 0:  # 수직 점근선 x = c
+                val = asymp["value"]
+                if sc.x_min <= val <= sc.x_max:
+                    col = color_override or "#ef4444"
+                    px = self._data_to_screen(val, 0, rect, sc).x()
+                    painter.setPen(QPen(QColor(col), 1.5, Qt.PenStyle.DotLine))
+                    painter.drawLine(QPointF(px, rect.top()), QPointF(px, rect.bottom()))
+                    self._guide_items.append({
+                        "kind": "vline", "x": float(val),
+                        "label": f"{tag}: {x_var} = {restore_symbolic_irrational(val)}",
+                        "color": col,
+                    })
+            elif a_type == 1:  # 수평 점근선 y = L
+                val = asymp["value"]
+                if sc.y_min <= val <= sc.y_max:
+                    col = color_override or "#14b8a6"
+                    py = self._data_to_screen(0, val, rect, sc).y()
+                    painter.setPen(QPen(QColor(col), 1.5, Qt.PenStyle.DashLine))
+                    painter.drawLine(QPointF(rect.left(), py), QPointF(rect.right(), py))
+                    self._guide_items.append({
+                        "kind": "hline", "y": float(val),
+                        "label": f"{tag}: {y_var} = {restore_exact_symbol(val)}",
+                        "color": col,
+                    })
+            elif a_type in (2, 3) and asymp["curve_y"] is not None:  # 사선/곡선 점근선
+                col = color_override or ("#3b82f6" if a_type == 2 else "#a855f7")
+                self._draw_curve(painter, self.pkt["x"], asymp["curve_y"], rect, sc, y_span, col, 1.6, Qt.PenStyle.DashDotLine)
+                eq_disp = eq.replace("y =", f"{y_var} =").replace("x", x_var)
+                self._guide_items.append({
+                    "kind": "curve", "xs": self.pkt["x"], "ys": asymp["curve_y"],
+                    "label": f"{tag}: {eq_disp}",
+                    "color": col,
+                })
 
-        for kp in kp_list:
-            pt = self._data_to_screen(kp["x"], kp["y"], rect, sc)
-            if not rect.contains(pt):
+    def _draw_period_and_envelope_overlay(self, painter: QPainter, rect: QRectF, sc: AScale):
+        if not self.pkt:
+            return
+        x_arr = self.pkt["x"]
+        y_span = max(sc.y_max - sc.y_min, 1e-6)
+        m1, m2 = self.pkt.get("meta1"), self.pkt.get("meta2")
+
+        targets = []
+        if self.show_f and self.analyze_f and m1:
+            targets.append(("f", m1, self.pkt["y"], self.pkt.get("period_val_f", self.pkt.get("period_val", float("nan"))), "#fbbf24"))
+        if self.show_g and self.analyze_g and m2 and self.pkt.get("yg") is not None:
+            targets.append(("g", m2, self.pkt["yg"], self.pkt.get("period_val_g", float("nan")), "#2dd4bf"))
+
+        for key, meta, y_arr, p_val, accent_hex in targets:
+            rhs = meta.get("rhs_display", "")
+            iv = meta.get("indep_var", "x")
+            dv = meta.get("dep_var", "y")
+            is_periodic = math.isfinite(p_val) and p_val > 1e-6
+
+            if is_periodic:
+                # 1) 1주기 밴드 및 주기 라벨
+                p_start = 0.0 if (sc.x_min <= 0.0 <= sc.x_max) else math.floor(sc.x_min / p_val) * p_val
+                p_end = p_start + p_val
+                pt_l = self._data_to_screen(p_start, 0.0, rect, sc)
+                pt_r = self._data_to_screen(p_end, 0.0, rect, sc)
+                band_col = QColor(accent_hex)
+                band_col.setAlpha(20)
+                painter.fillRect(QRectF(pt_l.x(), rect.top(), max(pt_r.x() - pt_l.x(), 2.0), rect.height()), band_col)
+                painter.setPen(QPen(QColor(accent_hex), 1.0, Qt.PenStyle.DotLine))
+                painter.drawLine(QPointF(pt_l.x(), rect.top()), QPointF(pt_l.x(), rect.bottom()))
+                painter.drawLine(QPointF(pt_r.x(), rect.top()), QPointF(pt_r.x(), rect.bottom()))
+
+                t_lbl = f"T = {restore_exact_symbol(p_val)}"
+                painter.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+                painter.setPen(QColor(accent_hex))
+                painter.drawText(QRectF(pt_l.x(), rect.top() + 4, max(pt_r.x() - pt_l.x(), 64), 16), Qt.AlignmentFlag.AlignCenter, t_lbl)
+
+                # 2) 유계 주기함수: 최초 1회 확정된 최대/중심/최소선 + 호버 등록
+                fin_y = y_arr[np.isfinite(y_arr) & (np.abs(y_arr) < 1e4)]
+                if len(fin_y) > 0 and not re.search(r"\b(tan|cot|sec|csc)\b", rhs):
+                    cache_key = (key, rhs.strip())
+                    if cache_key not in self._periodic_bounds_cache:
+                        kp_key = "keypoints_f" if key == "f" else "keypoints_g"
+                        kps = self.pkt.get(kp_key, self.pkt.get("keypoints", []) if key == "f" else [])
+                        max_ys = [kp["y"] for kp in kps if kp["type"] == 2 and math.isfinite(kp["y"])]
+                        min_ys = [kp["y"] for kp in kps if kp["type"] == 3 and math.isfinite(kp["y"])]
+                        y_hi = max(max_ys) if max_ys else float(np.max(fin_y))
+                        y_lo = min(min_ys) if min_ys else float(np.min(fin_y))
+                        self._periodic_bounds_cache[cache_key] = (y_hi, 0.5 * (y_hi + y_lo), y_lo)
+
+                    y_hi, y_mid, y_lo = self._periodic_bounds_cache[cache_key]
+                    if (y_hi - y_lo) > 1e-4:
+                        for tag, val, lcol in (
+                            ("최대", y_hi, "#f43f5e"),
+                            ("중심", y_mid, "#94a3b8"),
+                            ("최소", y_lo, "#38bdf8"),
+                        ):
+                            if sc.y_min <= val <= sc.y_max:
+                                py = self._data_to_screen(0.0, val, rect, sc).y()
+                                painter.setPen(QPen(QColor(lcol), 1.1, Qt.PenStyle.DashLine))
+                                painter.drawLine(QPointF(rect.left(), py), QPointF(rect.right(), py))
+                                self._guide_items.append({
+                                    "kind": "hline", "y": float(val),
+                                    "label": f"{tag}: {dv} = {restore_symbolic_irrational(val, eps=1e-4)}",
+                                    "color": lcol,
+                                })
+            else:
+                # 3) 변조 삼각함수 포락선: SymPy 추출 결과를 캐시해 재사용
+                env_key = (key, rhs.strip(), len(x_arr), round(float(x_arr[0]), 6), round(float(x_arr[-1]), 6))
+                if env_key not in self._envelope_cache:
+                    self._envelope_cache[env_key] = _extract_modulated_trig_envelope(rhs, iv, x_arr)
+                env = self._envelope_cache[env_key]
+                if env is None:
+                    continue
+                for tag, arr_k, lbl_k, col_hex in (
+                    ("최대", "y_max_arr", "max_label", "#f43f5e"),
+                    ("중심", "y_mid_arr", "mid_label", "#94a3b8"),
+                    ("최소", "y_min_arr", "min_label", "#38bdf8"),
+                ):
+                    self._draw_curve(painter, x_arr, env[arr_k], rect, sc, y_span, col_hex, 1.3, Qt.PenStyle.DashDotLine)
+                    self._guide_items.append({
+                        "kind": "curve", "xs": x_arr, "ys": env[arr_k],
+                        "label": f"{tag}: {dv} = {env[lbl_k]}",
+                        "color": col_hex,
+                    })
+
+    def _draw_keypoints(self, painter: QPainter, rect: QRectF, sc: AScale):
+        drawn_pts: list[tuple[float, float]] = []
+        y_span = max(sc.y_max - sc.y_min, 1e-6)
+
+        f_expr = self.pkt.get("f_expr", "") or ""
+        g_expr = self.pkt.get("g_expr", "") or ""
+        fkey = self.feature_filter.make_formula_key(f_expr, g_expr)
+        pf = self.pkt.get("period_val_f", self.pkt.get("period_val", float("nan")))
+        pg = self.pkt.get("period_val_g", float("nan"))
+        period_val = pf if (math.isfinite(pf) and pf > 1e-6) else (pg if (math.isfinite(pg) and pg > 1e-6) else None)
+        win_lo, win_hi = self.feature_filter.prepare_cycle_window(fkey, sc.x_min, sc.x_max, period=period_val)
+
+        all_kps = []
+        if self.show_f and self.analyze_f:
+            all_kps += [(kp, "f", None) for kp in self.pkt.get("keypoints_f", self.pkt.get("keypoints", []))]
+        if self.show_g and self.analyze_g:
+            all_kps += [(kp, "g", "#26c6da") for kp in self.pkt.get("keypoints_g", [])]
+        if self.show_f and self.show_g:
+            all_kps += [(kp, "int", "#e377c2") for kp in self.pkt.get("intersections", [])]
+
+        for kp, bucket, col_override in all_kps:
+            kp_t = int(kp["type"])
+            # 평소에는 restore_exact_symbol() 호출을 생략하고 호버 시 1회만 복원
+            raw_lbl = kp.get("label") or ""
+            preset_lbl = raw_lbl if ("√" in raw_lbl or "π" in raw_lbl) else ""
+            idx_key = f"t{kp_t}_{round(kp['x'], 3)}_{round(kp['y'], 3)}"
+            cache_key = f"{bucket}:{idx_key}"
+
+            ok, fx, fy, flbl = self.feature_filter.lock_point(bucket, idx_key, kp["x"], kp["y"], preset_lbl, y_span=y_span)
+            if not ok or not (win_lo <= fx <= win_hi):
+                continue
+            if not (sc.x_min <= fx <= sc.x_max and sc.y_min <= fy <= sc.y_max):
                 continue
 
-            kp_type = kp["type"]
-            t_name, color_hex, shape = KP_TYPE_STYLES.get(kp_type, ("특징점", "#000000", "circle"))
-            color = QColor(color_hex)
+            pt = self._data_to_screen(fx, fy, rect, sc)
+            if any(math.hypot(pt.x() - px, pt.y() - py) < 5.0 for px, py in drawn_pts):
+                continue
+            drawn_pts.append((pt.x(), pt.y()))
 
-            if kp_type in (2, 3, 4, 5):
-                drop_col = QColor(color)
-                drop_col.setAlpha(110)
-                painter.setPen(QPen(drop_col, 1.0, Qt.PenStyle.DotLine))
-                if sc.y_min <= 0 <= sc.y_max:
-                    painter.drawLine(pt, QPointF(pt.x(), p0.y()))
-                if sc.x_min <= 0 <= sc.x_max:
-                    painter.drawLine(pt, QPointF(p0.x(), pt.y()))
+            name, col_hex, shape = KP_TYPE_STYLES.get(kp_t, ("점", "#ffffff", "circle"))
+            final_col = col_override or col_hex
+            col = QColor(final_col)
+            painter.setPen(QPen(QColor("#ffffff") if self.dark_mode else QColor("#111827"), 1.2))
+            painter.setBrush(QBrush(col if shape != "hole" else (QColor("#1e2024") if self.dark_mode else QColor("#ffffff"))))
+            r = 5.0
 
-            if shape == "hole":
-                painter.setBrush(QBrush(QColor("#181a1f") if self.dark_mode else QColor("#ffffff")))
-                painter.setPen(QPen(color, 2.2))
+            if shape in ("circle", "hole"):
                 painter.drawEllipse(pt, r, r)
-            else:
-                painter.setBrush(QBrush(color))
-                painter.setPen(QPen(QColor("#ffffff"), 1.1))
-                if shape == "square":
-                    painter.drawRect(QRectF(pt.x() - r, pt.y() - r, r * 2, r * 2))
-                elif shape == "triangle_up":
-                    painter.drawPolygon(QPolygonF([
-                        QPointF(pt.x(), pt.y() - r * 1.35),
-                        QPointF(pt.x() - r * 1.15, pt.y() + r),
-                        QPointF(pt.x() + r * 1.15, pt.y() + r),
-                    ]))
-                elif shape == "triangle_down":
-                    painter.drawPolygon(QPolygonF([
-                        QPointF(pt.x(), pt.y() + r * 1.35),
-                        QPointF(pt.x() - r * 1.15, pt.y() - r),
-                        QPointF(pt.x() + r * 1.15, pt.y() - r),
-                    ]))
-                elif shape == "diamond":
-                    painter.drawPolygon(QPolygonF([
-                        QPointF(pt.x(), pt.y() - r * 1.35),
-                        QPointF(pt.x() + r * 1.35, pt.y()),
-                        QPointF(pt.x(), pt.y() + r * 1.35),
-                        QPointF(pt.x() - r * 1.35, pt.y()),
-                    ]))
-                elif shape == "star":
-                    star_pts = []
-                    for k in range(10):
-                        ang = -math.pi / 2 + k * (math.pi / 5)
-                        rad = (r * 1.45) if (k % 2 == 0) else (r * 0.62)
-                        star_pts.append(QPointF(pt.x() + rad * math.cos(ang), pt.y() + rad * math.sin(ang)))
-                    painter.drawPolygon(QPolygonF(star_pts))
-                else:
-                    painter.drawEllipse(pt, r, r)
+            elif shape == "square":
+                painter.drawRect(QRectF(pt.x() - r, pt.y() - r, r * 2, r * 2))
+            elif shape == "triangle_up":
+                painter.drawPolygon(QPolygonF([QPointF(pt.x(), pt.y() - r * 1.3), QPointF(pt.x() - r, pt.y() + r), QPointF(pt.x() + r, pt.y() + r)]))
+            elif shape == "triangle_down":
+                painter.drawPolygon(QPolygonF([QPointF(pt.x(), pt.y() + r * 1.3), QPointF(pt.x() - r, pt.y() - r), QPointF(pt.x() + r, pt.y() - r)]))
+            elif shape == "diamond":
+                painter.drawPolygon(QPolygonF([QPointF(pt.x(), pt.y() - r * 1.2), QPointF(pt.x() + r, pt.y()), QPointF(pt.x(), pt.y() + r * 1.2), QPointF(pt.x() - r, pt.y())]))
+            elif shape == "star":
+                self._draw_star_marker(painter, pt.x(), pt.y())
 
-            lbl = f"{t_name} {kp['label']}" if kp_type in (2, 3, 4, 5, 6) else kp["label"]
-            lbl_w = max(len(lbl) * 6.8 + 10, 52)
-            offsets = [(8, -20), (8, 6), (-lbl_w - 6, -20), (-lbl_w - 6, 6), (8, -36), (8, 22)]
-            chosen_rect = QRectF(pt.x() + 8, pt.y() - 20, lbl_w, 17)
-            for ox, oy in offsets:
-                cand = QRectF(pt.x() + ox, pt.y() + oy, lbl_w, 17)
-                if rect.contains(cand) and not any(cand.intersects(b) for b in placed_boxes):
-                    chosen_rect = cand
-                    break
-            placed_boxes.append(chosen_rect)
+            self._visible_kps.append({
+                "x": fx, "y": fy, "name": name,
+                "label": flbl, "cache_key": cache_key, "color": final_col,
+            })
 
-            pill_bg = QColor(24, 26, 31, 205) if self.dark_mode else QColor(255, 255, 255, 215)
-            painter.setBrush(QBrush(pill_bg))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawRoundedRect(chosen_rect.adjusted(-2, 0, 2, 0), 3, 3)
 
-            painter.setPen(color)
-            painter.drawText(chosen_rect, Qt.AlignmentFlag.AlignCenter, lbl)
+    def _draw_star_marker(self, painter: QPainter, cx, cy, r_out=7.0, r_in=3.2):
+        pts = []
+        for i in range(10):
+            ang = -math.pi / 2 + i * math.pi / 5
+            r = r_out if i % 2 == 0 else r_in
+            pts.append(QPointF(cx + r * math.cos(ang), cy + r * math.sin(ang)))
+        painter.drawPolygon(QPolygonF(pts))
 
     def _draw_legend_box(self, painter: QPainter, rect: QRectF):
+        if self.calc_mode and self.calc_result is not None:
+            r = self.calc_result
+            if r["kind"] == "scalar":
+                txt = f"계산 결과: {r['symbolic']}  (≈ {r['numeric']:.10g})" if r["numeric"] != float("nan") else f"계산 결과: {r['symbolic']}"
+                painter.setFont(QFont("Consolas", 10, QFont.Weight.Bold))
+                painter.setPen(QColor("#fbbf24") if self.dark_mode else QColor("#b45309"))
+                painter.drawText(QRectF(rect.left(), 6, rect.width(), 34), Qt.AlignmentFlag.AlignCenter, txt)
+                return
+
+        painter.setFont(QFont("Consolas", 9, QFont.Weight.Bold))
+        sc = self.pkt["scale"]
+        lock_tag = " [1:1 정사각 잠금]" if sc.is_1to1_locked else ""
+        parts = []
+
+        # 주함수 f 라벨 및 도함수
         m1 = self.pkt.get("meta1")
+        if self.show_f and (m1 or self.pkt.get("f_expr")):
+            f_lbl = m1["func_label"] if m1 else "f(x)"
+            f_disp = format_clean_expr(m1["rhs_display"]) if m1 else format_clean_expr(self.pkt["f_expr"])
+            parts.append(f"{f_lbl} = {f_disp}")
+            if self.show_derivative and self.analyze_f and m1 and m1.get("deriv_display"):
+                parts.append(f"{format_deriv_label(f_lbl)} = {m1['deriv_display']}")
+
+        # 보조함수 g 라벨 및 도함수
         m2 = self.pkt.get("meta2")
-        f_disp = format_clean_expr(m1["rhs_display"]) if m1 else format_clean_expr(self.pkt["f_expr"])
-        f_lbl = m1["func_label"] if m1 else "f(x)"
-        g_disp = format_clean_expr(m2["rhs_display"]) if m2 else format_clean_expr(self.pkt["g_expr"])
-        g_lbl = m2["func_label"] if m2 else "g(x)"
+        if self.show_g and self.pkt.get("g_expr"):
+            g_lbl = m2["func_label"] if m2 else "g(x)"
+            g_disp = format_clean_expr(m2["rhs_display"]) if m2 else format_clean_expr(self.pkt["g_expr"])
+            parts.append(f"{g_lbl} = {g_disp}")
+            if self.show_derivative and self.analyze_g and m2 and m2.get("deriv_display"):
+                parts.append(f"{format_deriv_label(g_lbl)} = {m2['deriv_display']}")
 
-        items = []
-        if self.show_f:
-            items.append(("#2196f3", f"{f_lbl} = {f_disp}"))
-            if self.show_derivative and self.analyze_f:
-                items.append(("#ff9800", f"도함수 {format_deriv_label(f_lbl)}"))
+        # 주기 표시 (분석 활성화된 함수의 주기 표출)
+        if self.show_f and self.analyze_f and self.pkt.get("period_label_f", self.pkt.get("period_label", "None")) != "None":
+            parts.append(f"T₁ = {self.pkt.get('period_label_f', self.pkt.get('period_label'))}")
+        if self.show_g and self.analyze_g and self.pkt.get("period_label_g", "None") != "None":
+            parts.append(f"T₂ = {self.pkt.get('period_label_g')}")
 
-        if self.show_g and self.pkt["yg"] is not None:
-            items.append(("#ab47bc", f"{g_lbl} = {g_disp}"))
-            if self.show_derivative and self.analyze_g and self.pkt.get("dyg") is not None:
-                items.append(("#00acc1", f"도함수 {format_deriv_label(g_lbl)}"))
+        if self.calc_mode and self.calc_result and self.calc_result["kind"] == "integral":
+            r = self.calc_result
+            parts.append(f"∫ = {r['symbolic']} (≈ {r['numeric']:.6g})")
 
-        if self.show_keypoints:
-            for tgt, is_on, hi_col in (("f", self.show_f and self.analyze_f, "#ff5722"), ("g", self.show_g and self.analyze_g and self.pkt["yg"] is not None, "#e91e63")):
-                if is_on:
-                    pmeta = self._compute_period_visual_meta(tgt)
-                    if pmeta:
-                        items.append((hi_col, f"Period({tgt}) T = {pmeta['T_label']}"))
-                        items.append(("#6b7280", f"Center({tgt}) y = {restore_exact_symbol(pmeta['y_mid'])}"))
+        header = "   |   ".join(parts) + lock_tag
+        painter.setPen(QColor("#f3f4f6") if self.dark_mode else QColor("#111827"))
+        painter.drawText(QRectF(rect.left(), 6, rect.width(), 34), Qt.AlignmentFlag.AlignCenter, header)
+# endregion
 
-        if self.show_asymptotes:
-            if self.show_f and self.analyze_f:
-                for a in self.pkt.get("asymptotes_f", self.pkt["asymptotes"]):
-                    if a["confirmed"]:
-                        items.append(("#8c564b", f"점근선({f_lbl}): {a['equation']}"))
-            if self.show_g and self.analyze_g and self.pkt["yg"] is not None:
-                for a in self.pkt.get("asymptotes_g", []):
-                    if a["confirmed"]:
-                        items.append(("#00897b", f"점근선({g_lbl}): {a['equation']}"))
-
-        if not items:
-            return
-
-        box_h = 14 + len(items) * 19
-        box_w = 250
-        box = QRectF(rect.right() - box_w - 12, rect.top() + 12, box_w, box_h)
-
-        bg = QColor(30, 34, 42, 230) if self.dark_mode else QColor(255, 255, 255, 230)
-        fg = QColor("#e5e7eb") if self.dark_mode else QColor("#1f2937")
-        painter.setBrush(QBrush(bg))
-        painter.setPen(QPen(QColor("#4b5563") if self.dark_mode else QColor("#cbd5e1"), 1.0))
-        painter.drawRoundedRect(box, 6, 6)
-
-        painter.setFont(QFont("Malgun Gothic", 8))
-        for idx, (c_hex, label) in enumerate(items):
-            y_pos = box.top() + 16 + idx * 19
-            painter.setPen(QPen(QColor(c_hex), 2.2))
-            painter.drawLine(QPointF(box.left() + 10, y_pos), QPointF(box.left() + 28, y_pos))
-            painter.setPen(fg)
-            painter.drawText(
-                QRectF(box.left() + 34, y_pos - 9, box_w - 42, 18),
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                label,
-            )
-
-# 5. PyQt6 통합 메인 윈도우
+# 5. CalcTech 메인 윈도우 UI (CalcTechMainWindow 클래스 존재)
 class CalcTechMainWindow(QMainWindow):
-
-    def __init__(self, engine: CalcTechEngine):
+    def __init__(self):
         super().__init__()
-        self.engine = engine
-        self.setWindowTitle("CalcTech 통합 미적분·점근선·파생함수 분석 워크벤치 (PyQt6)")
-        self.resize(1400, 860)
-        self.dark_mode = True
+        self.setWindowTitle("CalcTech — C 네이티브 엔진 × 8대 미적분·점근선 통합 워크벤치")
+        self.resize(1380, 820)
+        self.setMinimumSize(1100, 680)
 
+        self.engine = CalcTechEngine()
+        self.dll_handle = load_calctech_dll()
+        self.current_pkt = None
         self.x_min = -5.0
         self.x_max = 6.0
-        self.default_a = 1.6
-        self.default_b = 4.35
-        self._ab_toggle_next = "a"
+        self.default_a = -2.0
+        self.default_b = 2.0
+
+        self.calc_mode = False
 
         self._init_ui()
-        # 슬라이더 위치와 초기 라벨 값을 x_min/x_max 기준으로 동기화
-        self.slider_t.setValue(self._val_to_slider(2.15))
-        self.slider_a.setValue(self._val_to_slider(self.default_a))
-        self.slider_b.setValue(self._val_to_slider(self.default_b))
-        self._on_slider_changed()
-
-        self.report_box.setPlainText("대기 중: [수식 분석 및 렌더링] 버튼을 누르면 분석 결과가 표시됩니다.")
+        self._apply_theme(dark=True)
 
     def _init_ui(self):
-
         central = QWidget()
         self.setCentralWidget(central)
-        root_layout = QVBoxLayout(central)
-        root_layout.setContentsMargins(10, 10, 10, 10)
-        root_layout.setSpacing(6)
-        
-        editor_dll = load_calctech_dll()
-        self.editor1 = FormulaEditorWidget(editor_dll, curve_color="#2196f3", default_analysis=True)
-        self.editor2 = FormulaEditorWidget(editor_dll, curve_color="#ab47bc", default_analysis=False)
+        main_layout = QHBoxLayout(central)
+        main_layout.setContentsMargins(10, 10, 10, 10)
+        main_layout.setSpacing(10)
 
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        main_layout.addWidget(splitter)
 
-        # 1. 상단 통합 컨트롤 바 (가로축 범위 + 4대 기능 블록 + 수식창 접기/펼치기)
-        top_container = QVBoxLayout()
-        top_container.setSpacing(4)
+        # 좌측 메인 캔버스 (중앙 정렬 + 수식 입력창 캔버스 상단 도킹)
+        left_panel = QWidget()
+        left_layout = QVBoxLayout(left_panel)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(6)
 
-        range_row = QHBoxLayout()
-        range_row.setSpacing(8)
+        # [추가] 캔버스 상단 접이식 수식 입력 바
+        top_bar = QHBoxLayout()
+        top_bar.setContentsMargins(0, 0, 0, 0)
+        top_bar.setSpacing(6)
 
-        self.lbl_range = QLabel("x 범위:")
-        self.edit_xmin = QLineEdit("-5.0")
-        self.edit_xmin.setMaximumWidth(58)
-        self.edit_xmax = QLineEdit("6.0")
-        self.edit_xmax.setMaximumWidth(58)
+        self.btn_toggle_editors = QPushButton("수식 입력 ▲")
+        self.btn_toggle_editors.setCheckable(True)
+        self.btn_toggle_editors.setChecked(True)
+        self.btn_toggle_editors.setFixedWidth(100)
+        self.btn_toggle_editors.clicked.connect(self._toggle_editors_panel)
+        top_bar.addWidget(self.btn_toggle_editors)
 
-        range_row.addWidget(self.lbl_range)
-        range_row.addWidget(self.edit_xmin)
-        range_row.addWidget(QLabel("~"))
-        range_row.addWidget(self.edit_xmax)
+        self.lbl_status_chip = QLabel("엔진 준비됨")
+        self.lbl_status_chip.setStyleSheet("color: #9ca3af; font-size: 11px;")
+        top_bar.addWidget(self.lbl_status_chip)
+        top_bar.addStretch(1)
 
-        def _make_sep():
-            sep = QLabel("|")
-            sep.setStyleSheet("color: #4b5563; padding: 0 2px;")
-            return sep
-
-        # [블록 I] 기하·미적분 분석 레이어 (핵심만 기본 ON)
-        range_row.addWidget(_make_sep())
-        self.chk_kp = QCheckBox("심화정보")
+        # [신규] 상단 도구 모음 (표시/분석 토글 & 스케일 기준)
+        self.chk_kp = QCheckBox("특징점")
         self.chk_kp.setChecked(True)
         self.chk_asymp = QCheckBox("점근선")
         self.chk_asymp.setChecked(True)
-        self.chk_deriv = QCheckBox("도함수")
-        self.chk_deriv.setChecked(False)
-        for chk in (self.chk_kp, self.chk_asymp, self.chk_deriv):
-            chk.toggled.connect(self._on_toggle_options)
-            range_row.addWidget(chk)
-
-        # [블록 II] 인터랙티브 도구 모드 (필요 시 활성화)
-        range_row.addWidget(_make_sep())
+        self.chk_deriv = QCheckBox("도함수 f'(x)")
         self.chk_int = QCheckBox("정적분 영역")
-        self.chk_int.setChecked(False)
-        self.chk_pip = QCheckBox("PIP 분석")
-        self.chk_pip.setChecked(False)
-        for chk in (self.chk_int, self.chk_pip):
-            chk.toggled.connect(self._on_toggle_options)
-            range_row.addWidget(chk)
+        for chk in (self.chk_kp, self.chk_asymp, self.chk_deriv, self.chk_int):
+            chk.stateChanged.connect(self._on_toggle_options)
+            top_bar.addWidget(chk)
 
-        # [블록 III] 눈금 단위 보정 기준 (주함수 / 보조함수 / 1:1 등비율) + SymLog
-        range_row.addWidget(_make_sep())
         self.combo_scale_target = QComboBox()
-        self.combo_scale_target.addItems([
-            "눈금: 주함수 기준",
-            "눈금: 보조함수 기준",
-            "눈금: 1:1 보정",
-        ])
-        self.combo_scale_target.setStyleSheet(
-            "QComboBox { background: #2b2b2b; color: #e5e7eb; border: 1px solid #4b5563; "
-            "border-radius: 4px; padding: 2px 8px; font-size: 11px; }"
+        self.combo_scale_target.addItems(["주함수 기준", "보조함수 기준", "1:1 정사각"])
+        self.combo_scale_target.setFixedWidth(115)
+        self.combo_scale_target.currentIndexChanged.connect(lambda: self.analyze_formula())
+        top_bar.addWidget(self.combo_scale_target)
+
+        self.btn_add_g = QPushButton("+ 보조함수 g(x)")
+        self.btn_add_g.setCheckable(True)
+        self.btn_add_g.setChecked(False)
+        self.btn_add_g.clicked.connect(self._toggle_g_editor)
+        top_bar.addWidget(self.btn_add_g)
+
+        self.btn_theme = QPushButton("☀️ 라이트")
+        self.btn_theme.setFixedWidth(82)
+        self.btn_theme.clicked.connect(self._toggle_theme)
+        top_bar.addWidget(self.btn_theme)
+        left_layout.addLayout(top_bar)
+
+        # [수정] 접고 펼 수 있는 수식 입력 컨테이너
+        self.editor_container = QWidget()
+        ed_lay = QVBoxLayout(self.editor_container)
+        ed_lay.setContentsMargins(0, 0, 0, 0)
+        ed_lay.setSpacing(4)
+
+        self.editor1 = FormulaEditorWidget(
+            self.dll_handle, curve_color="#f97316", default_analysis=True,
         )
-        self.combo_scale_target.currentIndexChanged.connect(
-            lambda _: self.analyze_formula() if self.canvas.pkt else None
+        self.editor1.visibilityToggled.connect(lambda *_: self._on_curve_flags_changed())
+        self.editor1.analysisToggled.connect(lambda *_: self._on_curve_flags_changed())
+
+        self.editor2 = FormulaEditorWidget(
+        self.dll_handle, curve_color="#38bdf8", default_analysis=False,  # 기존 색상/기본값은 유지
         )
-        range_row.addWidget(self.combo_scale_target)
+        self.editor2.visibilityToggled.connect(lambda *_: self._on_curve_flags_changed())
+        self.editor2.analysisToggled.connect(lambda *_: self._on_curve_flags_changed())
+        self.editor1.set_latex("")
+        self.editor2.set_latex("")
+        self.editor2.hide()  # 초기에는 1개만 표시해 캔버스 극대화
 
-        self.chk_symlog = QCheckBox("SymLog")
-        self.chk_symlog.setChecked(False)
-        self.chk_symlog.toggled.connect(self._on_toggle_options)
-        range_row.addWidget(self.chk_symlog)
-
-        self.btn_toggle_editors = QPushButton("▲ 수식창 접기")
-        self.btn_toggle_editors.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.btn_toggle_editors.setStyleSheet(
-            "QPushButton { background: #2b2b2b; color: #d1d5db; border: 1px solid #4b5563; "
-            "border-radius: 4px; padding: 3px 10px; font-size: 11px; }"
-            "QPushButton:hover { background: #374151; }"
-        )
-        range_row.addWidget(self.btn_toggle_editors)
-        top_container.addLayout(range_row)
-
-        self.editors_widget = QWidget()
-        editors_row = QHBoxLayout(self.editors_widget)
-        editors_row.setContentsMargins(0, 0, 0, 0)
-        editors_row.setSpacing(10)
-
-        def _sync_editors_height(_=None):
-            h = max(self.editor1.canvas_frame.height(), self.editor2.canvas_frame.height())
-            self.editor1.canvas_frame.setFixedHeight(h)
-            self.editor2.canvas_frame.setFixedHeight(h)
-
-        def _toggle_editors():
-            will_show = not self.editors_widget.isVisible()
-            self.editors_widget.setVisible(will_show)
-            self.btn_toggle_editors.setText("▲ 수식창 접기" if will_show else "▼ 수식창 펼치기")
-            if will_show:
-                self.editor1.setFocus()
-
-        self.btn_toggle_editors.clicked.connect(_toggle_editors)
-
-        self.editor1.heightChanged.connect(_sync_editors_height)
-        self.editor2.heightChanged.connect(_sync_editors_height)
+        self.editor1.formulaConfirmed.connect(lambda *_: self.analyze_formula())
+        self.editor2.formulaConfirmed.connect(lambda *_: self.analyze_formula())
         self.editor1.tabPressed.connect(self.editor2.setFocus)
         self.editor2.tabPressed.connect(self.editor1.setFocus)
+        ed_lay.addWidget(self.editor1)
+        ed_lay.addWidget(self.editor2)
+        left_layout.addWidget(self.editor_container)
 
-        self.editor1.visibilityToggled.connect(lambda v: (setattr(self.canvas, "show_f", v), self.canvas.update()))
-        self.editor2.visibilityToggled.connect(lambda v: (setattr(self.canvas, "show_g", v), self.canvas.update()))
+        # [추가] 계산기 모드 전용 워크스페이스 (평소엔 hidden)
+        self.calc_workspace = QWidget()
+        calc_ws_lay = QVBoxLayout(self.calc_workspace)
+        calc_ws_lay.setContentsMargins(20, 20, 20, 20)
+        calc_ws_lay.setSpacing(14)
 
-        self.editor1.analysisToggled.connect(lambda v: (setattr(self.canvas, "analyze_f", v), self.canvas.update()))
-        self.editor2.analysisToggled.connect(lambda v: (setattr(self.canvas, "analyze_g", v), self.canvas.update()))
+        calc_header = QLabel(" CalcTech 공학 계산기 모드  (f(x)=... / g(x)=... 정의 후 위 식에서 int·sum·diff·lim·방정식 호출 가능  |  `canv` 입력 시 그래프 복귀)")
+        calc_header.setStyleSheet("color: #f59e0b; font-size: 13px; font-weight: bold;")
+        calc_ws_lay.addWidget(calc_header)
 
-        self.editor1.formulaConfirmed.connect(lambda _: self.analyze_formula())
-        self.editor2.formulaConfirmed.connect(lambda _: self.analyze_formula())
+        self.lbl_calc_big_result = QLabel("결과 대기 중...")
+        self.lbl_calc_big_result.setWordWrap(True)
+        self.lbl_calc_big_result.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_calc_big_result.setMinimumHeight(90)
+        self.lbl_calc_big_result.setStyleSheet(
+            "background: #14171c; color: #34d399; border: 1px solid #374151; "
+            "border-radius: 10px; font-size: 22px; font-weight: bold; padding: 14px;"
+        )
+        calc_ws_lay.addWidget(self.lbl_calc_big_result)
 
-        editors_row.addWidget(self.editor1, stretch=1)
-        editors_row.addWidget(self.editor2, stretch=1)
+        self.calc_func1 = FormulaEditorWidget(self.dll_handle, curve_color="#f97316", default_analysis=False, show_toolbar=False)
+        self.calc_func2 = FormulaEditorWidget(self.dll_handle, curve_color="#00acc1", default_analysis=False, show_toolbar=False)
+        for cf in (self.calc_func1, self.calc_func2):
+            cf.set_latex("")
+            cf.formulaConfirmed.connect(self.analyze_formula)
 
-        top_container.addWidget(self.editors_widget)
-        root_layout.addLayout(top_container)
+        row_f1 = QHBoxLayout()
+        lbl_cf1 = QLabel("함수 f:")
+        lbl_cf1.setFixedWidth(56)
+        lbl_cf1.setStyleSheet("color: #fb923c; font-weight: bold;")
+        row_f1.addWidget(lbl_cf1)
+        row_f1.addWidget(self.calc_func1, stretch=1)
+        calc_ws_lay.addLayout(row_f1)
 
-        # 2. 중앙 스플리터
-        splitter = QSplitter(Qt.Orientation.Horizontal)
+        row_f2 = QHBoxLayout()
+        lbl_cf2 = QLabel("함수 g:")
+        lbl_cf2.setFixedWidth(56)
+        lbl_cf2.setStyleSheet("color: #22d3ee; font-weight: bold;")
+        row_f2.addWidget(lbl_cf2)
+        row_f2.addWidget(self.calc_func2, stretch=1)
+        calc_ws_lay.addLayout(row_f2)
+        calc_ws_lay.addStretch(1)
+
+        self.calc_workspace.hide()
+        left_layout.addWidget(self.calc_workspace, stretch=1)
+
+        # Tab 키 3칸 순환 (위 식 -> 함수 f -> 함수 g -> 위 식)
+        self.editor1.tabPressed.disconnect()
+        self.editor1.tabPressed.connect(
+            lambda: self.calc_func1.setFocus() if self.calc_mode else (self.editor2.setFocus() if self.editor2.isVisible() else None)
+        )
+        self.calc_func1.tabPressed.connect(self.calc_func2.setFocus)
+        self.calc_func2.tabPressed.connect(self.editor1.setFocus)
+
+        self.calc_func1.installEventFilter(self)
+        self.calc_func2.installEventFilter(self)
+        self.editor1.installEventFilter(self)
+
+        self.editor1.incompleteSlot.connect(
+            lambda msg: self._show_incomplete_warning(
+                self.editor1, msg, label="위 수식창" if self.calc_mode else "주함수 f"
+            )
+        )
+        self.editor2.incompleteSlot.connect(
+            lambda msg: self._show_incomplete_warning(self.editor2, msg, label="보조함수 g")
+        )
+        self.calc_func1.incompleteSlot.connect(
+            lambda msg: self._show_incomplete_warning(self.calc_func1, msg, label="함수 f")
+        )
+        self.calc_func2.incompleteSlot.connect(
+            lambda msg: self._show_incomplete_warning(self.calc_func2, msg, label="함수 g")
+        )
+
+        self._mension_target_widget = None
+        self._mension_auto_closed = False
+        self._injecting_mension = False
+
+        self.mension_popup = QListWidget(self)
+        self.mension_popup.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.mension_popup.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.mension_popup.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.mension_popup.setUniformItemSizes(True)
+        self.mension_popup.itemClicked.connect(self._on_mension_item_clicked)
+        self.mension_popup.hide()
+
+        for child in self.editor1.findChildren(QWidget):
+            child.installEventFilter(self)
+        self.editor1.formulaConfirmed.connect(lambda *_: self.mension_popup.hide())
+
+        # 그래프 캔버스
         self.canvas = CalcTechIntegratedCanvas(
             on_point_picked=self._on_canvas_point_picked,
             on_view_changed=self._on_canvas_view_changed,
+            on_pip_toggled=self._on_pip_toggled,
         )
-        splitter.addWidget(self.canvas)
+        self.canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        left_layout.addWidget(self.canvas, stretch=1)
+        
+        splitter.addWidget(left_panel)
 
+        # 우측 제어 패널
         side_panel = QWidget()
-        side_panel.setMaximumWidth(370)
+        side_panel.setFixedWidth(370)
         side_layout = QVBoxLayout(side_panel)
-        side_layout.setContentsMargins(4, 0, 0, 0)
+        side_layout.setContentsMargins(6, 4, 4, 4)
+        side_layout.setSpacing(8)
 
-        # 10대 파생함수 PIP 제어
-        grp_pip = QGroupBox("10대 파생함수 PIP 서브캔버스")
-        pip_form = QFormLayout(grp_pip)
-        self.combo_pip = QComboBox()
-        self.combo_pip.addItems(DERIVATIVE_MODES)
-        self.combo_pip.currentIndexChanged.connect(self._on_slider_changed)
-        pip_form.addRow("파생 모드:", self.combo_pip)
+        # 1. 수식 입력 및 범위 제어 그룹
+        grp_in = QGroupBox("1. 수식 및 탐색 구간")
+        form_in = QFormLayout(grp_in)
 
-        self.slider_t = QSlider(Qt.Orientation.Horizontal)
-        self.slider_t.setRange(0, 1000)
-        self.lbl_t = QLabel("기준점 t = 2.15")
-        self.slider_t.valueChanged.connect(self._on_slider_changed)
-        pip_form.addRow(self.lbl_t, self.slider_t)
+        self.btn_analyze = QPushButton("분석 실행 (Enter)")
+        self.edit_xmin = QLineEdit(str(self.x_min))
+        self.edit_xmax = QLineEdit(str(self.x_max))
 
-        self.slider_n = QSlider(Qt.Orientation.Horizontal)
-        self.slider_n.setRange(1, 10)
-        self.slider_n.setValue(4)
-        self.lbl_n = QLabel("차수/반복 n = 4")
-        self.slider_n.valueChanged.connect(self._on_slider_changed)
-        pip_form.addRow(self.lbl_n, self.slider_n)
-        side_layout.addWidget(grp_pip)
+        range_row = QHBoxLayout()
+        range_row.addWidget(self.edit_xmin)
+        range_row.addWidget(QLabel("~"))
+        range_row.addWidget(self.edit_xmax)
+        form_in.addRow("X 구간:", range_row)
+        form_in.addRow(self.btn_analyze)
+        side_layout.addWidget(grp_in)
 
-        # 정적분 [a, b] 제어
-        grp_int = QGroupBox("정적분 구간 [a, b] 제어")
-        int_form = QFormLayout(grp_int)
+        # 2. 적분 슬라이더 (상단 도킹으로 이관된 위젯은 유지하고 숨김)
+        grp_layer = QGroupBox("2. 적분 구간 조절")
+        lay_l = QVBoxLayout(grp_layer)
         self.slider_a = QSlider(Qt.Orientation.Horizontal)
         self.slider_a.setRange(0, 1000)
-        self.lbl_a = QLabel("시작점 a = 1.60")
-        self.slider_a.valueChanged.connect(self._on_slider_changed)
-        int_form.addRow(self.lbl_a, self.slider_a)
-
+        self.slider_a.setValue(self._val_to_slider(self.default_a))
         self.slider_b = QSlider(Qt.Orientation.Horizontal)
         self.slider_b.setRange(0, 1000)
-        self.lbl_b = QLabel("끝점 b = 4.35")
+        self.slider_b.setValue(self._val_to_slider(self.default_b))
+        self.slider_a.valueChanged.connect(self._on_slider_changed)
         self.slider_b.valueChanged.connect(self._on_slider_changed)
-        int_form.addRow(self.lbl_b, self.slider_b)
+        self.lbl_a = QLabel(f"시작점 a = {self.default_a:.2f}")
+        self.lbl_b = QLabel(f"끝점 b = {self.default_b:.2f}")
+        lay_l.addWidget(self.lbl_a)
+        lay_l.addWidget(self.slider_a)
+        lay_l.addWidget(self.lbl_b)
+        lay_l.addWidget(self.slider_b)
+        side_layout.addWidget(grp_layer)
 
-        btn_reset = QPushButton("적분 구간 초기화")
-        btn_reset.clicked.connect(self._reset_sliders)
-        int_form.addRow(btn_reset)
-        side_layout.addWidget(grp_int)
+        # 3. 정밀 분석 리포트
+        grp_rep = QGroupBox("3. 정밀 분석 리포트 (특징점 · 점근선 · 정적분)")
+        lay_r = QVBoxLayout(grp_rep)
+        self.txt_report = QTextEdit()
+        self.txt_report.setReadOnly(True)
+        self.txt_report.setFont(QFont("Consolas", 9))
+        lay_r.addWidget(self.txt_report)
+        side_layout.addWidget(grp_rep, stretch=1)
 
-        # 통합 분석 리포트
-        grp_report = QGroupBox("수식 · 특징점 · 할선 분석 리포트")
-        rep_layout = QVBoxLayout(grp_report)
-        self.report_box = QTextEdit()
-        self.report_box.setReadOnly(True)
-        rep_layout.addWidget(self.report_box)
-        side_layout.addWidget(grp_report, stretch=1)
-
-        splitter.addWidget(side_panel)
-        splitter.setStretchFactor(0, 4)
-        splitter.setStretchFactor(1, 1)
-        root_layout.addWidget(splitter, stretch=1)
-
-        self.pip_timeline_bar = QWidget()
-        self.pip_timeline_bar.setStyleSheet("background: #181a1f; border-top: 1px solid #374151;")
-        tl_row = QHBoxLayout(self.pip_timeline_bar)
-        tl_row.setContentsMargins(10, 5, 10, 5)
-        tl_row.setSpacing(10)
-
-        self.combo_pip_bottom = QComboBox()
-        self.combo_pip_bottom.addItems([m.label for m in PIP_MANSIONS])
-        self.combo_pip_bottom.setStyleSheet(
-            "QComboBox { background: #262932; color: #f3f4f6; border: 1px solid #4b5563; border-radius: 4px; padding: 3px 8px; }"
-        )
-        tl_row.addWidget(self.combo_pip_bottom)
-
-        self.lbl_pip_t = QLabel("t = 1.00 (곡선을 클릭해 PIP 열기 / 창 드래그 이동)")
-        self.lbl_pip_t.setStyleSheet("color: #d1d5db; font-family: Consolas, 'Malgun Gothic'; font-size: 11px;")
-        tl_row.addWidget(self.lbl_pip_t)
-
-        self.slider_pip_t = QSlider(Qt.Orientation.Horizontal)
-        self.slider_pip_t.setRange(0, 1000)
-        self.slider_pip_t.setValue(500)
-        tl_row.addWidget(self.slider_pip_t, stretch=1)
-
-        self.lbl_pip_n = QLabel("n = 4")
-        self.lbl_pip_n.setStyleSheet("color: #67e8f9; font-family: Consolas; font-size: 11px;")
-        self.slider_pip_n = QSlider(Qt.Orientation.Horizontal)
-        self.slider_pip_n.setRange(0, 10)
-        self.slider_pip_n.setValue(4)
-        self.slider_pip_n.setMaximumWidth(130)
-        tl_row.addWidget(self.lbl_pip_n)
-        tl_row.addWidget(self.slider_pip_n)
-        self.lbl_pip_n.hide()
-        self.slider_pip_n.hide()
-
-        root_layout.addWidget(self.pip_timeline_bar)
-        self.pip_timeline_bar.hide()
-
-        self.combo_pip_bottom.currentIndexChanged.connect(lambda idx: (
-            self.combo_scale_target.setCurrentIndex(2) if PIP_MANSIONS[idx].auto_1to1 else None,
-            self._on_slider_changed()
-        ))
-        self.slider_pip_t.valueChanged.connect(self._on_slider_changed)
-        self.slider_pip_n.valueChanged.connect(self._on_slider_changed)
-
+        # 캔버스 최대화를 위해 우측 패널은 필요 시 열 수 있도록 숨김
         side_panel.hide()
-        
-    def _clear_workspace(self):
-        self.canvas.clear_canvas()
-        self.report_box.setPlainText("캔버스가 초기화되었습니다. [수식 분석 및 렌더링] 버튼을 눌러주세요.")
+        splitter.addWidget(side_panel)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 0)
+    
+    def _set_calc_display(self, text: str, level: str = "result"):
+        if level == "warn":
+            self.lbl_calc_big_result.setStyleSheet(
+                "background: #231c10; color: #fbbf24; border: 1.5px solid #f59e0b; "
+                "border-radius: 10px; font-size: 15px; font-weight: bold; padding: 14px;"
+            )
+        elif level == "info":
+            self.lbl_calc_big_result.setStyleSheet(
+                "background: #14171c; color: #9ca3af; border: 1px solid #374151; "
+                "border-radius: 10px; font-size: 14px; font-weight: bold; padding: 14px;"
+            )
+        else:
+            self.lbl_calc_big_result.setStyleSheet(
+                "background: #14171c; color: #34d399; border: 1px solid #374151; "
+                "border-radius: 10px; font-size: 22px; font-weight: bold; padding: 14px;"
+            )
+        self.lbl_calc_big_result.setText(text)
 
-    def _val_to_slider(self, val: float) -> int:
-        ratio = (val - self.x_min) / max(self.x_max - self.x_min, 1e-9)
-        return int(round(max(0.0, min(1.0, ratio)) * 1000))
+    def _show_incomplete_warning(self, editor, msg: str, label: str = "", focus_editor: bool = True):
+        prefix = f"[{label}] " if label else ""
+        full_msg = f"{prefix}{msg} 빈칸을 채운 뒤 다시 Enter를 눌러주세요."
+        if editor is not None:
+            editor.set_warning(True)
+        if self.calc_mode:
+            self.editor1.clear_calc_result()
+            self._set_calc_display(full_msg, level="warn")
+        self.lbl_status_chip.setText(full_msg)
+        self.lbl_status_chip.setStyleSheet("color: #fbbf24; font-size: 11px; font-weight: bold;")
+        # 에디터의 ed_state와 커서는 건드리지 않고 그대로 포커스만 유지
+        if focus_editor and editor is not None and editor.isVisible():
+            editor.setFocus()
 
-    def _slider_to_x(self, slider_val: int) -> float:
-        return self.x_min + (self.x_max - self.x_min) * (slider_val / 1000.0)
+    def _visible_calc_editors(self) ->  list:
+        """현재 계산기 모드에서 실제로 떠 있는 입력창 목록 (표시된 위젯만 반환)"""
+        editors = [self.editor1]
+        for attr in ("calc_func1", "calc_func2"):
+            ed = getattr(self, attr, None)
+            if ed is not None and ed.isVisible():
+                editors.append(ed)
+        return editors
 
-    def analyze_formula(self, init_a=None, init_b=None, preserve_y=None):
+    def _handle_global_escape(self):
+        if not self.calc_mode:
+            return
+        editors = self._visible_calc_editors()
+        focused = self.focusWidget()
+        current_ed = next((e for e in editors if e is focused or e.isAncestorOf(focused)), self.editor1)
+
+        if current_ed.has_content():
+            current_ed.set_warning(False)
+            current_ed.set_latex("")
+            current_ed.setFocus()
+            return
+
+        if all(not e.has_content() for e in editors):
+            self.exit_calculator_mode()
+        else:
+            current_ed.set_warning(False)
+            current_ed.set_latex("")
+
+    def enter_calculator_mode(self):
+        if hasattr(self, "mension_popup"): self.mension_popup.hide()
+        self.calc_mode = True
+        self.canvas.calc_mode = True
+        self.editor2.hide()
+        self.canvas.hide()
+        self.calc_workspace.show()
+        self.editor1.set_latex("")
+        if hasattr(self, "calc_func1"):
+            self.calc_func1.set_latex("")
+            self.calc_func2.set_latex("")
+        self.lbl_calc_big_result.setText("수식을 입력하세요 (예: lim(x, 0, sin(x)/x), x^2 - 4 = 0, int(0, oo, e^(-x), dx))")
+        self.lbl_status_chip.setText("계산기 모드 (`canv` 입력 또는 빈 화면 Esc로 복귀)")
+        self.editor1.setFocus()
+
+    def exit_calculator_mode(self):
+        self.calc_mode = False
+        self.canvas.calc_mode = False
+        self.calc_workspace.hide()
+        self.canvas.show()
+        if hasattr(self, "btn_add_g") and self.btn_add_g.isChecked():
+            self.editor2.show()
+        self.editor1.set_latex("")
+        self.lbl_status_chip.setText("엔진 준비됨")
+        self.editor1.setFocus()
+
+    def _is_editor1_event(self, obj) -> bool:
+        return obj is self.editor1 or (isinstance(obj, QWidget) and self.editor1.isAncestorOf(obj))
+
+    def _hide_mension_if_unfocused(self):
+        fw = self.focusWidget()
+        if (fw is None or not self._is_editor1_event(fw)) and not self.mension_popup.underMouse():
+            self.mension_popup.hide()
+
+    def _show_mension_popup(self, items: list[tuple[str, str]]):
+        if not items or self.calc_mode or not self.editor1.isVisible():
+            self.mension_popup.hide()
+            return
+        self.mension_popup.clear()
+        for kw, desc in items:
+            it = QListWidgetItem(f"[{kw}]   {desc}")
+            it.setData(Qt.ItemDataRole.UserRole, kw)
+            self.mension_popup.addItem(it)
+        self.mension_popup.setCurrentRow(0)
+
+        fm = self.mension_popup.fontMetrics()
+        max_text_w = max(
+            fm.horizontalAdvance(self.mension_popup.item(i).text())
+            for i in range(self.mension_popup.count())
+        )
+        popup_w = max(360, min(self.editor1.width(), max_text_w + 36))
+        row_h = max(28, self.mension_popup.sizeHintForRow(0), fm.height() + 14)
+        popup_h = row_h * self.mension_popup.count() + 10
+
+        pos = self.editor1.mapTo(self, QPoint(0, self.editor1.height()))
+        px = max(8, min(self.width() - popup_w - 8, pos.x() + 4))
+        py = min(self.height() - popup_h - 8, pos.y() + 2)
+        self.mension_popup.setGeometry(px, py, popup_w, popup_h)
+        self.mension_popup.show()
+        self.mension_popup.raise_()
+
+    def _open_mension_popup_if_at_end(self):
+        if self.calc_mode:
+            return
+        ok, expr = self.editor1.try_get_plain_expr()
+        if not ok:
+            return
+        expr = expr.rstrip()
+        if expr.endswith("[]"):
+            base = expr[:-2].strip()
+            self._mension_auto_closed = True
+        elif expr.endswith("["):
+            base = expr[:-1].strip()
+            self._mension_auto_closed = False
+        else:
+            return
+        if not base:
+            return
+        self._show_mension_popup(MENSION_POPUP_ITEMS)
+
+    def _sync_mension_popup(self):
+        if not self.mension_popup.isVisible():
+            return
+        ok, expr = self.editor1.try_get_plain_expr()
+        if not ok:
+            self.mension_popup.hide()
+            return
+        expr = expr.rstrip()
+        pat = r"\[([a-zA-Z0-9_=+\-κ]*)\]$" if self._mension_auto_closed else r"\[([a-zA-Z0-9_=+\-κ]*)$"
+        m = re.search(pat, expr)
+        if not m:
+            self.mension_popup.hide()
+            return
+        typed = m.group(1).lower()
+        filtered = [item for item in MENSION_POPUP_ITEMS if typed in item[0].lower()]
+        if not filtered:
+            self.mension_popup.hide()
+            return
+        self._show_mension_popup(filtered)
+
+    def _on_mension_item_clicked(self, item: QListWidgetItem):
+        kw = item.data(Qt.ItemDataRole.UserRole)
+        if kw:
+            self._apply_mension_keyword(kw)
+
+    def _send_key_to_editor(self, target: QWidget, key: int, text: str = ""):
+        press = QKeyEvent(QEvent.Type.KeyPress, key, Qt.KeyboardModifier.NoModifier, text)
+        release = QKeyEvent(QEvent.Type.KeyRelease, key, Qt.KeyboardModifier.NoModifier, text)
+        QApplication.sendEvent(target, press)
+        QApplication.sendEvent(target, release)
+
+    def _apply_mension_keyword(self, keyword: str):
+        self.mension_popup.hide()
+        target = self._mension_target_widget or self.editor1
+        ok, expr = self.editor1.try_get_plain_expr()
+        if not ok:
+            return
+        expr = expr.rstrip()
+
+        pat = r"\[([a-zA-Z0-9_=+\-κ]*)\]$" if self._mension_auto_closed else r"\[([a-zA-Z0-9_=+\-κ]*)$"
+        m = re.search(pat, expr)
+        typed = m.group(1) if m else ""
+
+        target.setFocus()
+        self._injecting_mension = True
         try:
-            raw1 = self.editor1.get_plain_expr().strip()
-            raw2 = self.editor2.get_plain_expr().strip()
-            if not raw1 and not raw2:
-                raise ValueError("수식을 입력해주세요.")
+            for _ in range(len(typed)):
+                self._send_key_to_editor(target, Qt.Key.Key_Backspace)
 
-            calc1 = evaluate_calculator_input(raw1) if raw1 else None
-            self.editor1.set_calc_result(calc1["symbolic"], calc1["numeric"]) if calc1 else self.editor1.clear_calc_result()
+            for ch in keyword:
+                k_code = Qt.Key.Key_Equal if ch == "=" else getattr(Qt.Key, f"Key_{ch.upper()}", 0)
+                self._send_key_to_editor(target, k_code, ch)
 
-            # 1) 왼쪽 입력창이 int(...) 정적분이면 피적분함수를 그래프로 그리고 적분 구간 음영 활성화
-            if calc1 and calc1["kind"] == "integral":
-                a_b, b_b = calc1["int_bounds"]
-                lo, hi = min(a_b, b_b), max(a_b, b_b)
-                pad = max(1.0, (hi - lo) * 0.35)
-                self.edit_xmin.setText(f"{lo - pad:.4g}")
-                self.edit_xmax.setText(f"{hi + pad:.4g}")
-                meta1 = parse_equation_meta(calc1["plot_expr"], default_func="f")
-                meta1["indep_var"] = calc1["indep_var"]
-                meta1["func_label"] = f"f({calc1['indep_var']})"
-                init_a, init_b = a_b, b_b
-                self.chk_int.setChecked(True)
-            elif calc1 and calc1["kind"] == "scalar":
-                # 순수 계산기 모드 (예: e - 1) -> 결과 배지만 표시하고 종료
-                return
+            if not self._mension_auto_closed:
+                self._send_key_to_editor(target, Qt.Key.Key_BracketRight, "]")
             else:
-                meta1 = parse_equation_meta(raw1, default_func="f")
+                self._send_key_to_editor(target, Qt.Key.Key_Right)
+        finally:
+            self._injecting_mension = False
 
-            # 2) 오른쪽 입력창 판별 (계산기 식이면 결과 배지만 띄우고 보조곡선에서는 제외)
-            calc2 = evaluate_calculator_input(raw2, ref_meta=meta1) if raw2 else None
-            self.editor2.set_calc_result(calc2["symbolic"], calc2["numeric"]) if calc2 else self.editor2.clear_calc_result()
+    def eventFilter(self, obj, event):
+        if self._injecting_mension:
+            return super().eventFilter(obj, event)
 
-            meta2 = None
-            if raw2 and calc2 is None:
-                meta2 = parse_equation_meta(
-                    raw2,
-                    default_func="g",
-                    locked_indep=meta1["indep_var"],
-                    locked_dep=meta1["dep_var"],
+        if event.type() == QEvent.Type.KeyPress:
+            key = event.key()
+
+            # 1) 멘션 팝업이 열려 있을 때 키보드 선택/닫기/실시간 필터링
+            if self.mension_popup.isVisible() and self._is_editor1_event(obj):
+                if key == Qt.Key.Key_Down:
+                    self.mension_popup.setCurrentRow((self.mension_popup.currentRow() + 1) % self.mension_popup.count())
+                    return True
+                if key == Qt.Key.Key_Up:
+                    self.mension_popup.setCurrentRow((self.mension_popup.currentRow() - 1) % self.mension_popup.count())
+                    return True
+                if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Tab):
+                    cur_item = self.mension_popup.currentItem()
+                    if cur_item is not None:
+                        self._apply_mension_keyword(cur_item.data(Qt.ItemDataRole.UserRole))
+                    return True
+                if key == Qt.Key.Key_Escape:
+                    self.mension_popup.hide()
+                    return True
+                QTimer.singleShot(0, self._sync_mension_popup)
+                return False
+
+            # 2) 그래프 모드에서 editor1 맨 끝에 '[' 입력 시 멘션 팝업 열기
+            if (
+                not self.calc_mode
+                and self._is_editor1_event(obj)
+                and (key == Qt.Key.Key_BracketLeft or event.text() == "[")
+                and not (event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier))
+            ):
+                self._mension_target_widget = obj
+                QTimer.singleShot(0, self._open_mension_popup_if_at_end)
+                return False
+
+            # 3) 기존 계산기 모드 Esc 동작 유지
+            if key == Qt.Key.Key_Escape and self.calc_mode:
+                if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                    self.exit_calculator_mode()
+                else:
+                    self._handle_global_escape()
+                return True
+
+        elif event.type() == QEvent.Type.FocusOut and self.mension_popup.isVisible() and self._is_editor1_event(obj):
+            QTimer.singleShot(0, self._hide_mension_if_unfocused)
+
+        return super().eventFilter(obj, event)
+
+    def _val_to_slider(self, val):
+        return int(np.clip((val - self.x_min) / max(self.x_max - self.x_min, 1e-6) * 1000, 0, 1000))
+
+    def _slider_to_x(self, sval):
+        return self.x_min + (sval / 1000.0) * (self.x_max - self.x_min)
+        
+    def _strip_mension_directives(self, expr: str) -> str:
+        """수식 내 저택 예약어 태그([inv], [taylor:5] 등)만 깔끔히 제거"""
+        cleaned = expr
+        while True:
+            next_expr, target_mid, _, _ = extract_mension_directive(cleaned)
+            if target_mid is None:
+                break
+            cleaned = next_expr
+        return cleaned
+
+    def _on_pip_toggled(self, is_active: bool):
+        if not is_active:
+            self.editor1.remove_mension_brackets(MENSION_KEYWORD_MAP)
+            self.lbl_status_chip.setText("그래프 탐색 모드")
+            if self.combo_scale_target.currentIndex() == 2:
+                self.combo_scale_target.blockSignals(True)
+                self.combo_scale_target.setCurrentIndex(0)
+                self.combo_scale_target.blockSignals(False)
+                self.analyze_formula(allow_mension=False)
+
+    def _toggle_editors_panel(self, checked: bool):
+        self.editor_container.setVisible(checked)
+        self.btn_toggle_editors.setText("수식 입력 ▲" if checked else "수식 입력 ▼")
+
+    def _toggle_g_editor(self, checked: bool):
+        self.editor2.setVisible(checked)
+        self.btn_add_g.setText("− 보조함수 닫기" if checked else "+ 보조함수 g(x)")
+        if not checked:
+            self.editor2.reset_editor()
+            self.editor1.setFocus()
+            self.analyze_formula()
+
+    def _on_curve_flags_changed(self):
+        self.canvas.show_f = self.editor1.is_curve_visible
+        self.canvas.show_g = self.editor2.is_curve_visible and self.editor2.isVisible()
+        self.canvas.analyze_f = self.editor1.is_analysis_active
+        self.canvas.analyze_g = self.editor2.is_analysis_active and self.editor2.isVisible()
+        self.canvas.update()
+
+    def _toggle_theme(self):
+        new_dark = not self.canvas.dark_mode
+        self._apply_theme(new_dark)
+        self.btn_theme.setText("라이트" if new_dark else "다크")
+
+    def _apply_theme(self, dark: bool):
+        self.canvas.dark_mode = dark
+        if dark:
+            self.setStyleSheet("""
+                QMainWindow, QWidget { background-color: #181a1f; color: #e5e7eb; font-family: 'Malgun Gothic'; }
+                QGroupBox { border: 1px solid #374151; border-radius: 6px; margin-top: 8px; padding-top: 10px; font-weight: bold; }
+                QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color: #93c5fd; }
+                QLineEdit, QComboBox, QTextEdit { background: #1f2937; border: 1px solid #4b5563; border-radius: 4px; padding: 4px; color: #f3f4f6; }
+                QPushButton { background: #2563eb; border: none; border-radius: 5px; padding: 6px 12px; color: white; font-weight: bold; }
+                QPushButton:hover { background: #1d4ed8; }
+            """)
+        else:
+            self.setStyleSheet("""
+                QMainWindow, QWidget { background-color: #f8fafc; color: #0f172a; font-family: 'Malgun Gothic'; }
+                QGroupBox { border: 1px solid #cbd5e1; border-radius: 6px; margin-top: 8px; padding-top: 10px; font-weight: bold; }
+                QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color: #1d4ed8; }
+                QLineEdit, QComboBox, QTextEdit { background: #ffffff; border: 1px solid #cbd5e1; border-radius: 4px; padding: 4px; color: #0f172a; }
+                QPushButton { background: #2563eb; border: none; border-radius: 5px; padding: 6px 12px; color: white; font-weight: bold; }
+                QPushButton:hover { background: #1e40af; }
+            """)
+        if hasattr(self, "mension_popup"):
+            if dark:
+                self.mension_popup.setStyleSheet(
+                    "QListWidget { background: #1f2937; border: 1px solid #60a5fa; border-radius: 6px; padding: 4px; color: #e5e7eb; font-size: 12px; }"
+                    "QListWidget::item { padding: 6px 10px; border-radius: 4px; }"
+                    "QListWidget::item:selected { background: #2563eb; color: #ffffff; }"
                 )
+            else:
+                self.mension_popup.setStyleSheet(
+                    "QListWidget { background: #ffffff; border: 1px solid #2563eb; border-radius: 6px; padding: 4px; color: #0f172a; font-size: 12px; }"
+                    "QListWidget::item { padding: 6px 10px; border-radius: 4px; }"
+                    "QListWidget::item:selected { background: #2563eb; color: #ffffff; }"
+                )
+        self.canvas.update()
+
+    def analyze_formula(
+        self,
+        init_a=None,
+        init_b=None,
+        preserve_y=None,
+        allow_mension: bool = True,
+        focus_on_error: bool = True,
+    ):
+        # 1) editor1 안전 조회 (ValueError 방지)
+        ok1, raw1 = self.editor1.try_get_plain_expr()
+        if not ok1:
+            self._show_incomplete_warning(
+                self.editor1,
+                raw1,
+                label="위 수식창" if self.calc_mode else "주함수 f",
+                focus_editor=focus_on_error,
+            )
+            return
+        raw1 = raw1.strip()
+        print("[PLAIN]", repr(raw1))
+        self.editor1.set_warning(False)
+
+        # calc / canv 명령어는 다른 슬롯에 빈칸이 있어도 먼저 통과시켜 복귀 가능하게 처리
+        if raw1.lower() == "calc":
+            self.enter_calculator_mode()
+            return
+        if raw1.lower() == "canv":
+            self.exit_calculator_mode()
+            return
+
+        # 2) 계산기 모드: 하단 f(x), g(x) 정의 수집 후 상단 식을 1회만 평가
+        if self.calc_mode:
+            func_defs: dict[str, tuple[str, str]] = {}
+            for slot_label, cf in (("함수 f", self.calc_func1), ("함수 g", self.calc_func2)):
+                ok_cf, cf_raw = cf.try_get_plain_expr()
+                if not ok_cf:
+                    self._show_incomplete_warning(
+                        cf, cf_raw, label=slot_label, focus_editor=focus_on_error
+                    )
+                    return
+                cf.set_warning(False)
+                cf_raw = cf_raw.strip()
+                if not cf_raw:
+                    continue
+                if cf_raw.lower() == "canv":
+                    self.exit_calculator_mode()
+                    return
+                parsed_def = _parse_calc_func_def(cf_raw)
+                if parsed_def is None:
+                    msg = f"[{slot_label}] f(x) = ... 또는 g(t) = ... 형식으로 정의하세요."
+                    cf.set_warning(True)
+                    self.editor1.clear_calc_result()
+                    self._set_calc_display(msg, level="warn")
+                    self.lbl_status_chip.setText(msg)
+                    self.lbl_status_chip.setStyleSheet(
+                        "color: #fbbf24; font-size: 11px; font-weight: bold;"
+                    )
+                    if focus_on_error and cf.isVisible():
+                        cf.setFocus()
+                    return
+                fname, param, body = parsed_def
+                func_defs[fname] = (param, body)
+
+            if not raw1:
+                self.editor1.clear_calc_result()
+                self.lbl_status_chip.setText("계산기 모드 (`canv` 입력 또는 빈 화면 Esc로 복귀)")
+                self.lbl_status_chip.setStyleSheet("color: #9ca3af; font-size: 11px;")
+                if func_defs:
+                    self._set_calc_display(
+                        "함수 정의 저장됨. 위 수식창에 계산식을 입력하세요.", level="info"
+                    )
+                else:
+                    self._set_calc_display(
+                        "수식을 입력하세요 (`canv` 입력 또는 빈 화면 Esc로 복귀)", level="info"
+                    )
+                return
+
+            ref_m = self.current_pkt.get("meta1") if self.current_pkt else None
+            try:
+                res = evaluate_calculator_input(raw1, ref_m, func_defs=func_defs)
+            except Exception as exc:
+                msg = f"오류: {exc}"
+                self.editor1.clear_calc_result()
+                self._set_calc_display(msg, level="warn")
+                self.lbl_status_chip.setText(msg)
+                self.lbl_status_chip.setStyleSheet(
+                    "color: #fbbf24; font-size: 11px; font-weight: bold;"
+                )
+                return
+
+            if res is None:
+                msg = "계산 가능한 수치식·적분·급수·미분·극한·방정식이 아닙니다."
+                self.editor1.clear_calc_result()
+                self._set_calc_display(msg, level="warn")
+                self.lbl_status_chip.setText(msg)
+                self.lbl_status_chip.setStyleSheet(
+                    "color: #fbbf24; font-size: 11px; font-weight: bold;"
+                )
+                return
+
+            exact_s = res["symbolic"]
+            num_v = res["numeric"]
+            if isinstance(num_v, (int, float)) and math.isfinite(num_v):
+                approx_s = f"{num_v:.10g}"
+                disp = f"= {exact_s}" + (f"   (≈ {approx_s})" if approx_s != exact_s else "")
+            else:
+                disp = f"= {exact_s}"
+            self._set_calc_display(disp, level="result")
+            self.lbl_status_chip.setText("계산기 모드 (`canv` 입력 또는 빈 화면 Esc로 복귀)")
+            self.lbl_status_chip.setStyleSheet("color: #9ca3af; font-size: 11px;")
+            self.editor1.set_calc_result(exact_s, num_v)
+            return
+
+        # 3) 일반 그래프 모드: 멘션 지시어 파싱 및 editor2 안전 조회
+        raw1, target_mid, target_sub, target_n = extract_mension_directive(raw1)
+        if not allow_mension:
+            target_mid = None
+
+        raw2 = ""
+        if self.editor2.isVisible():
+            ok2, raw2 = self.editor2.try_get_plain_expr()
+            if not ok2:
+                self._show_incomplete_warning(
+                    self.editor2, raw2, label="보조함수 g", focus_editor=focus_on_error
+                )
+                return
+            raw2 = raw2.strip()
+            self.editor2.set_warning(False)
+
+        # 정적분 정의 함수 / 단일 계산식 처리
+        if raw1 and not raw2:
+            int_func_spec = parse_integral_defined_function(raw1)
+            if int_func_spec is not None:
+                try:
+                    x_min = float(self.edit_xmin.text())
+                    x_max = float(self.edit_xmax.text())
+                except ValueError:
+                    x_min, x_max = -6.0, 6.0
+                if x_max <= x_min:
+                    x_min, x_max = -6.0, 6.0
+                try:
+                    pkt = build_integral_func_packet(int_func_spec, x_range=(x_min, x_max))
+                except Exception as exc:
+                    QMessageBox.warning(self, "정적분 함수 오류", str(exc))
+                    return
+                self.editor1.clear_calc_result()
+                self.canvas.calc_mode = False
+                self.canvas.calc_result = None
+                if self.current_pkt is not None:
+                    self.current_pkt["cleanup_fn"]()
+                self.current_pkt = pkt
+                self.x_min, self.x_max = x_min, x_max
+                self.default_a = x_min + (x_max - x_min) * 0.3
+                self.default_b = x_min + (x_max - x_min) * 0.7
+                sc = pkt["scale"]
+                if preserve_y is not None:
+                    sc.y_min, sc.y_max = preserve_y
+                    sc.y_tick_step = max((sc.y_max - sc.y_min) / 8.0, 1e-4)
+                else:
+                    self.canvas.is_panned = False
+                self.chk_deriv.setText(f"도함수 {format_deriv_label(int_func_spec['func_label'])}")
+                self.canvas.set_packet(pkt, self.default_a, self.default_b)
+                self._update_report(pkt)
+                self.lbl_status_chip.setText(f"분석 완료  |  정적분 정의 함수 {int_func_spec['func_label']}")
+                self.lbl_status_chip.setStyleSheet("color: #9ca3af; font-size: 11px;")
+                if target_mid is not None:
+                    self.canvas.show_pip = True
+                    self.canvas.pip_sub_mode = target_sub
+                    self.canvas.pip_target = "f"
+                    self.canvas._switch_pip_mension(target_mid, custom_n=target_n)
+                    init_t = 0.5 * (sc.x_min + sc.x_max)
+                    self.canvas._trigger_pip_at(init_t, pkt["eval_fn"](init_t))
+                return
+
+            ref_m = self.current_pkt.get("meta1") if self.current_pkt else None
+            try:
+                calc_res = evaluate_calculator_input(raw1, ref_m)
+            except ValueError as e:
+                QMessageBox.warning(self, "수식 계산 오류", str(e))
+                return
+            if calc_res is not None:
+                self.editor1.set_calc_result(calc_res["symbolic"], calc_res["numeric"])
+                self.canvas.calc_mode = True
+                self.canvas.calc_result = calc_res
+                if calc_res["kind"] == "integral":
+                    a_b, b_b = calc_res["int_bounds"]
+                    raw1 = calc_res["plot_expr"]
+                    self.chk_int.setChecked(True)
+                    is_inf_a, is_inf_b = math.isinf(a_b), math.isinf(b_b)
+                    if is_inf_a or is_inf_b:
+                        self.edit_xmin.setText("-8" if is_inf_a else f"{a_b - 2:g}")
+                        self.edit_xmax.setText("8" if is_inf_b else f"{b_b + 2:g}")
+                    else:
+                        pad = max((abs(b_b - a_b)) * 0.35, 1.5)
+                        self.edit_xmin.setText(f"{min(a_b, b_b) - pad:g}")
+                        self.edit_xmax.setText(f"{max(a_b, b_b) + pad:g}")
+                else:
+                    self.lbl_status_chip.setText("수식 계산 완료")
+                    self.lbl_status_chip.setStyleSheet("color: #9ca3af; font-size: 11px;")
+                    self.canvas.update()
+                    return
+            else:
+                self.editor1.clear_calc_result()
+                self.canvas.calc_mode = False
+                self.canvas.calc_result = None
+        else:
+            self.editor1.clear_calc_result()
+            self.canvas.calc_mode = False
+            self.canvas.calc_result = None
+
+        if not raw1 and not raw2:
+            if self.current_pkt is not None:
+                self.current_pkt["cleanup_fn"]()
+                self.current_pkt = None
+            self.canvas.set_packet(None)
+            self.lbl_status_chip.setText("엔진 준비됨")
+            self.lbl_status_chip.setStyleSheet("color: #9ca3af; font-size: 11px;")
+            return
+
+        # 4) 주함수(함수 1)와 보조함수(함수 2) 독립 파싱
+        try:
+            if raw1:
+                meta1 = parse_equation_meta(raw1, default_func="f")
+                meta2 = (
+                    parse_equation_meta(
+                        raw2,
+                        default_func="g",
+                        locked_indep=meta1["indep_var"],
+                        locked_dep=meta1["dep_var"],
+                    )
+                    if raw2
+                    else None
+                )
+            else:
+                meta1 = None
+                meta2 = parse_equation_meta(raw2, default_func="g")
+        except ValueError as e:
+            QMessageBox.warning(self, "변수 일치 오류", str(e))
+            return
+
+        try:
             x_min = float(self.edit_xmin.text())
             x_max = float(self.edit_xmax.text())
             if x_max <= x_min:
-                raise ValueError("범위 최댓값이 최솟값보다 커야 합니다.")
-        except ValueError as e:
+                raise ValueError("x_max는 x_min보다 커야 합니다.")
+        except Exception as e:
             QMessageBox.warning(self, "입력 오류", str(e))
             return
 
+        self.x_min, self.x_max = x_min, x_max
+
+        scale_target = self.combo_scale_target.currentIndex()
         try:
-            pkt = self.engine.run_pipeline(
-                f_expr=meta1["c_expr"],
-                g_expr=meta2["c_expr"] if meta2 else None,
+            pkt = self.engine.run_piecewise_pipeline(
+                raw_f_rhs=meta1["rhs_display"] if meta1 else None,
+                indep_var_f=meta1["indep_var"] if meta1 else "x",
+                raw_g_rhs=meta2["rhs_display"] if meta2 else None,
+                indep_var_g=meta2["indep_var"] if meta2 else "x",
                 x_range=(x_min, x_max),
-                canvas_width_px=max(self.canvas.width(), 800),
+                num_points=1600,
+                canvas_width_px=self.canvas.width(),
                 pi_mode=False,
-                scale_target=self.combo_scale_target.currentIndex(),
+                scale_target=scale_target,
             )
         except Exception as e:
-            QMessageBox.critical(self, "수식 분석 오류", str(e))
+            QMessageBox.critical(self, "엔진 실행 오류", str(e))
             return
-        
+
+        # 1회 계산으로 도함수 수식 문자열 메타에 저장 (render 루프 무부하)
+        if meta1:
+            _augment_transcendental_asymptotes_and_kps(pkt, meta1, target="f")
+            meta1["deriv_display"] = compute_symbolic_derivative_str(
+                meta1["rhs_display"], meta1["indep_var"]
+            )
+        if meta2:
+            _augment_transcendental_asymptotes_and_kps(pkt, meta2, target="g")
+            meta2["deriv_display"] = compute_symbolic_derivative_str(
+                meta2["rhs_display"], meta2["indep_var"]
+            )
         pkt["meta1"] = meta1
         pkt["meta2"] = meta2
-        self.lbl_range.setText(f"{meta1['indep_var']} 범위:")
-        self.chk_deriv.setText(f"도함수 {format_deriv_label(meta1['func_label'])}")
-        self.combo_scale_target.setItemText(0, f"눈금: {meta1['func_label']} 기준")
-        self.combo_scale_target.setItemText(1, f"눈금: {meta2['func_label']} 기준" if meta2 else "눈금: 보조함수 기준")
+
+        # 체크박스 라벨을 주함수 변수(f'(x) 또는 f'(t))로 동기화
+        if meta1:
+            self.chk_deriv.setText(f"도함수 {format_deriv_label(meta1['func_label'])}")
+        elif meta2:
+            self.chk_deriv.setText(f"도함수 {format_deriv_label(meta2['func_label'])}")
+
+        if self.current_pkt is not None:
+            self.current_pkt["cleanup_fn"]()
+        self.current_pkt = pkt
 
         sc = pkt["scale"]
         if preserve_y is not None:
             sc.y_min, sc.y_max = preserve_y
-            if not sc.is_1to1_locked:
-                sc.y_tick_step = max((sc.y_max - sc.y_min) / 8.0, 1e-6)
+            sc.y_tick_step = max((sc.y_max - sc.y_min) / 8.0, 1e-4)
+        else:
+            self.canvas.is_panned = False
+            self.canvas.integral_anchors.clear()
+            self.canvas.integral_hover_x = None
+            self.canvas.integral_cached = None
 
-        self.x_min, self.x_max = sc.x_min, sc.x_max
+        a_val = init_a if init_a is not None else max(sc.x_min + 0.5, min(self.default_a, sc.x_max - 0.5))
+        a_val = float(a_val) if a_val not in (None, "") else 0.0
+        init_b = float(init_b) if init_b not in (None, "") else None
+        default_b = float(self.default_b)
 
-        if init_a is None:
-            init_a = sc.x_min + (sc.x_max - sc.x_min) * 0.3
-        if init_b is None:
-            init_b = sc.x_min + (sc.x_max - sc.x_min) * 0.7
-        self.default_a, self.default_b = init_a, init_b
+        b_val = init_b if init_b is not None else max(a_val + 0.5, min(default_b, sc.x_max - 0.5))
+        self.default_a, self.default_b = a_val, b_val
 
-        for sl, val in ((self.slider_a, init_a), (self.slider_b, init_b)):
-            sl.blockSignals(True)
-            sl.setValue(self._val_to_slider(val))
-            sl.blockSignals(False)
+        self.slider_a.blockSignals(True)
+        self.slider_b.blockSignals(True)
+        self.slider_a.setValue(self._val_to_slider(a_val))
+        self.slider_b.setValue(self._val_to_slider(b_val))
+        self.slider_a.blockSignals(False)
+        self.slider_b.blockSignals(False)
 
-        self.canvas.set_packet(pkt, init_a, init_b)
-        self._update_report(pkt)
+        self.canvas.show_f = self.editor1.is_curve_visible
+        self.canvas.show_g = self.editor2.is_curve_visible and self.editor2.isVisible()
+        self.canvas.analyze_f = self.editor1.is_analysis_active
+        self.canvas.analyze_g = self.editor2.is_analysis_active and self.editor2.isVisible()
+
+        self.canvas.set_packet(pkt, int_a=a_val, int_b=b_val)
+        self.canvas._sync_pip_bar()
         self._on_slider_changed()
+        self._update_report(pkt)
+        self.lbl_status_chip.setText(
+            f"분석 완료  |  특징점 {len(pkt['keypoints_f'])}개 · 점근선 {len(pkt['asymptotes_f'])}개"
+        )
+        self.lbl_status_chip.setStyleSheet("color: #9ca3af; font-size: 11px;")
+
+        # 파이프라인 완료 및 set_packet() 직후 PIP 즉시 트리거
+        if target_mid is not None:
+            self.canvas.show_pip = True
+            self.canvas.pip_sub_mode = target_sub
+            self.canvas.pip_target = "f" if meta1 is not None else "g"
+            self.canvas._switch_pip_mension(target_mid, custom_n=target_n)
+
+            # 현재 화면 중앙을 초기 기준점 t로 잡아 즉시 렌더링
+            init_t = 0.5 * (sc.x_min + sc.x_max)
+            ev_init = pkt["eval_fn"] if meta1 is not None else pkt["eval_g_fn"]
+            self.canvas._trigger_pip_at(init_t, ev_init(init_t))
+            
+    def _on_canvas_view_changed(self, new_xmin, new_xmax, new_ymin, new_ymax, reanalyze: bool):
+        self.x_min, self.x_max = new_xmin, new_xmax
+        self.edit_xmin.setText(f"{new_xmin:.4g}")
+        self.edit_xmax.setText(f"{new_xmax:.4g}")
+        if reanalyze:
+            cur_a = self._slider_to_x(self.slider_a.value())
+            cur_b = self._slider_to_x(self.slider_b.value())
+            self.analyze_formula(
+                init_a=cur_a,
+                init_b=cur_b,
+                preserve_y=(new_ymin, new_ymax),
+                allow_mension=False,
+            )
+
+    def _on_canvas_point_picked(self, x_val):
+        t_val = float(np.clip(x_val, self.x_min, self.x_max))
+        self.canvas.param_t = t_val
+        self.canvas._refresh_floating_pips()
+
+    def _on_toggle_options(self):
+        self.canvas.show_keypoints = self.chk_kp.isChecked()
+        self.canvas.show_asymptotes = self.chk_asymp.isChecked()
+        self.canvas.show_derivative = self.chk_deriv.isChecked()
+        self.canvas.show_integral = self.chk_int.isChecked()
+        self.canvas.update()
 
     def _on_slider_changed(self):
-        mension = PIP_MANSIONS[self.combo_pip_bottom.currentIndex()]
-        t = self._slider_to_x(self.slider_pip_t.value())
-        n = self.slider_pip_n.value()
         a = self._slider_to_x(self.slider_a.value())
         b = self._slider_to_x(self.slider_b.value())
-
-        self.lbl_pip_n.setVisible(mension.needs_n)
-        self.slider_pip_n.setVisible(mension.needs_n)
-        self.lbl_pip_n.setText(f"차수 n={n}" if mension.mension_id == 5 else f"스텝 k={n}")
-        self.lbl_pip_t.setText(f"t = {t:.3f}  (PIP 창 드래그 이동 가능)")
 
         self.lbl_a.setText(f"시작점 a = {a:.2f}")
         self.lbl_b.setText(f"끝점 b = {b:.2f}")
 
-        self.canvas.set_params(mension.mension_id, t, n, a, b)
         self.canvas._refresh_floating_pips()
 
-    def _reset_sliders(self):
-        self.slider_a.setValue(self._val_to_slider(self.default_a))
-        self.slider_b.setValue(self._val_to_slider(self.default_b))
-
-    def _on_toggle_options(self):
-        self.canvas.show_derivative = self.chk_deriv.isChecked()
-        self.canvas.show_asymptotes = self.chk_asymp.isChecked()
-        self.canvas.show_keypoints = self.chk_kp.isChecked()
-        self.canvas.show_integral = self.chk_int.isChecked()
-        self.canvas.show_pip = self.chk_pip.isChecked()
-        self.canvas.symlog_y = self.chk_symlog.isChecked()
-        self.pip_timeline_bar.setVisible(self.chk_pip.isChecked())
-        self.canvas._refresh_floating_pips()
-        self.canvas.update()
-
-    def _on_canvas_view_changed(self, new_xmin: float, new_xmax: float, new_ymin: float, new_ymax: float, reanalyze: bool):
-        self.x_min, self.x_max = new_xmin, new_xmax
-        self.edit_xmin.setText(f"{new_xmin:.3f}")
-        self.edit_xmax.setText(f"{new_xmax:.3f}")
-        if reanalyze:
-            cur_a = self._slider_to_x(self.slider_a.value())
-            cur_b = self._slider_to_x(self.slider_b.value())
-            self.analyze_formula(init_a=cur_a, init_b=cur_b, preserve_y=(new_ymin, new_ymax))
-        elif self.canvas.pkt:
-            sc = self.canvas.pkt["scale"]
-            sc.x_min, sc.x_max = new_xmin, new_xmax
-            sc.y_min, sc.y_max = new_ymin, new_ymax
-            if not sc.is_1to1_locked:
-                sc.y_tick_step = max((new_ymax - new_ymin) / 8.0, 1e-6)
-            self.canvas.update()
-    
-    def _on_canvas_point_picked(self, kind: str, payload):
-        if kind == "t":
-            self.slider_t.setValue(self._val_to_slider(payload))
-            self.slider_pip_t.blockSignals(True)
-            self.slider_pip_t.setValue(self._val_to_slider(payload))
-            self.slider_pip_t.blockSignals(False)
-            self.lbl_pip_t.setText(f"t = {payload:.3f}  (PIP 창을 드래그해서 위치를 옮겨보세요)")
-        elif kind == "ab":
-            if self._ab_toggle_next == "a":
-                self.slider_a.setValue(self._val_to_slider(payload))
-                self._ab_toggle_next = "b"
-            else:
-                self.slider_b.setValue(self._val_to_slider(payload))
-                self._ab_toggle_next = "a"
-        elif kind == "secant" and self.canvas.pkt:
-            (x1, y1), (x2, y2) = payload
-            if abs(x2 - x1) < 1e-9:
-                return
-            m = (y2 - y1) / (x2 - x1)
-            c = y1 - m * x1
-            pkt = self.canvas.pkt
-            xs = pkt["x"]
-            diff = pkt["y"] - (m * xs + c)
-            roots = []
-            for i in range(len(xs) - 1):
-                if np.isfinite(diff[i]) and np.isfinite(diff[i + 1]) and diff[i] * diff[i + 1] <= 0:
-                    rx = 0.5 * (xs[i] + xs[i + 1])
-                    if abs(diff[i]) < 2.0 and all(abs(rx - r) > 1e-2 for r in roots):
-                        roots.append(rx)
-
-            sec_info = [
-                "\n[할선(Secant Line) 분석 결과]",
-                f"  - 선택 점 1: ({x1:.4f}, {y1:.4f})",
-                f"  - 선택 점 2: ({x2:.4f}, {y2:.4f})",
-                f"  - 할선 방정식: y = {m:.4f}x + {c:.4f}",
-                "  - 탐지된 교점: " + (", ".join(f"({r:.3f}, {pkt['eval_fn'](r):.3f})" for r in roots) or "없음"),
-            ]
-            self._update_report(pkt, extra_lines=sec_info)
-
-    def _update_report(self, pkt, extra_lines=None):
+    def _update_report(self, pkt):
         lines = [
-            f"● 활성 엔진: {pkt['engine']}",
-            f"● LaTeX 변환: {pkt['f_latex']}",
-            f"● 탐지된 주기: {pkt['period_label']}",
-            "\n[확정 점근선 목록]",
+            f"[실행 커널] {pkt['engine']}",
+            f"[파싱 LaTeX] {pkt['f_latex']}",
+            f"[주기 판별] {pkt['period_label']}",
+            f"[X 스케일] [{pkt['scale'].x_min:.3f}, {pkt['scale'].x_max:.3f}] (π 눈금={bool(pkt['scale'].resolved_pi_x)})",
+            f"[Y 스케일] [{pkt['scale'].y_min:.3f}, {pkt['scale'].y_max:.3f}] (1:1 잠금={bool(pkt['scale'].is_1to1_locked)})",
+            "",
+            f"■ 확정 점근선 ({len(pkt['asymptotes'])}개):",
         ]
         if not pkt["asymptotes"]:
-            lines.append("  - 탐지된 점근선 없음")
+            lines.append("  - 없음")
         for a in pkt["asymptotes"]:
-            lines.append(f"  - {a['equation']} (확정={a['confirmed']})")
+            t_name = {0: "수직", 1: "수평", 2: "사선", 3: "곡선"}.get(a["type"], "기타")
+            lines.append(f"  - [{t_name}] {a['equation']}")
 
-        lines.append("\n[주요 특징점 좌표 (기호 복원)]")
+        lines.append("")
+        lines.append(f"■ 핵심 특징점 ({len(pkt['keypoints'])}개):")
         if not pkt["keypoints"]:
-            lines.append("  - 구간 내 특징점 없음")
-        for kp in pkt["keypoints"]:
-            t_name, _, _ = KP_TYPE_STYLES.get(kp["type"], ("특징점", None, None))
-            lines.append(f"  - {t_name}: {kp['label']}")
+            lines.append("  - 없음")
+        for kp in pkt["keypoints"][:25]:
+            k_name = KP_TYPE_STYLES.get(kp["type"], ("점", "", ""))[0]
+            lines.append(f"  - [{k_name}] ({kp['x']:.4f}, {kp['y']:.4f})  {kp['label']}")
+        if len(pkt["keypoints"]) > 25:
+            lines.append(f"  ... 외 {len(pkt['keypoints']) - 25}개")
 
-        if extra_lines:
-            lines.extend(extra_lines)
-
-        self.report_box.setPlainText("\n".join(lines))
+        self.txt_report.setPlainText("\n".join(lines))
 
     def closeEvent(self, event):
-        if self.canvas.pkt and "cleanup_fn" in self.canvas.pkt:
-            self.canvas.pkt["cleanup_fn"]()
+        if self.current_pkt is not None:
+            self.current_pkt["cleanup_fn"]()
+            self.current_pkt = None
         super().closeEvent(event)
 
-# 6. 애플리케이션 엔트리 포인트
 if __name__ == "__main__":
     app = QApplication(sys.argv)
-    app.setFont(QFont("Malgun Gothic", 9))
-
-    engine = CalcTechEngine()
-    window = CalcTechMainWindow(engine)
-    window.show()
+    win = CalcTechMainWindow()
+    win.show()
     sys.exit(app.exec())

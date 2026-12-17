@@ -23,6 +23,11 @@ static void free_editor_node_recursive(EditorNode* node);
 static EditorNode* get_head_sibling(EditorNode* node);
 static void insert_node_after(EditorNode* target, EditorNode* new_node);
 static void insert_pow_with_base(EditorState* state);
+static int get_default_slot_count(ENType type);
+static int is_simple_number_or_single_var(const char* s, int len);
+static int node_needs_pow_base_parens(const EditorNode* base);
+static void insert_auto_paren(EditorState* state);
+static int handle_close_paren(EditorState* state);
 static void replace_node_in_place(EditorNode* old_node, EditorNode* new_node);
 static void ed_append_str(char* buf, size_t buf_size, const char* str);
 static void serialize_node_to_latex(const EditorState* state, const EditorNode* node, char* buf, size_t buf_size);
@@ -35,6 +40,8 @@ static void delete_struct_node(EditorState* state, EditorNode* target);
 static void collect_cursor_stops(const EditorNode* node, double* cur_x, int y_tier, CursorStop* stops, int* count, int max_stops);
 static void replace_parent_slot_ptr(EditorNode* parent, EditorNode* old_child, EditorNode* new_child);
 static void handle_key_left(EditorState* state);
+static void insert_node_before(EditorNode* target, EditorNode* new_node);
+static void unlink_empty_text_with_next(EditorNode* node);
 static void handle_key_right(EditorState* state);
 static void handle_key_backspace(EditorState* state);
 static int is_at_term_start(const EditorState* state);
@@ -107,6 +114,7 @@ static const StructCmdSpec STRUCT_CMD_TABLE[] = {
     { "diff",      ED_NODE_DIFF,      3 },
     { "lim",       ED_NODE_LIM,       3 },
     { "sum",       ED_NODE_SUM,       3 },
+    { "prod",       ED_NODE_PROD,       3 },
     { "int",       ED_NODE_INT,       4 },
     {"restricted", ED_NODE_RESTRICTED, 2}
 };
@@ -150,6 +158,7 @@ static EditorNode* create_struct_node(ENType type, int slot_count) {
     }
     return node;
 }
+
 // 동적 텍스트 버퍼의 cursor_offset 위치에 문자 1개 삽입
 static void text_node_insert_char(EditorNode* node, char ch) {
     if (!node || node->type != ED_NODE_TEXT) return;
@@ -314,9 +323,19 @@ static void delete_struct_node(EditorState* state, EditorNode* target) {
         free_editor_node_recursive(target);
 
         state->current = prev_node;
+        if (prev_node->type == ED_NODE_TEXT && prev_node->text_len == 0 &&
+            !prev_node->prev && !prev_node->next) {
+            EditorNode* ph = create_editor_node(ED_NODE_PLACEHOLDER);
+            if (ph) {
+                replace_node_in_place(prev_node, ph);
+                prev_node = ph;
+            }
+        }
+        state->current = prev_node;
         if (prev_node->type == ED_NODE_TEXT) {
             prev_node->cursor_offset = prev_node->text_len;
         }
+
     }
     else if (target->next) {
         EditorNode* next_node = target->next;
@@ -498,7 +517,7 @@ static void handle_key_left(EditorState* state) {
         cur->cursor_offset--;
     }
     // 2. 구조 노드 자체(탈출 직후 위치)에 있다면 마지막 슬롯의 끝으로 재진입
-    else if (cur->children[0] != NULL) {
+    else if (cur->child_count > 0 && cur->children[0] != NULL) {
         int last_idx = 0;
         while (last_idx + 1 < cur->child_count && cur->children[last_idx + 1] != NULL) {
             last_idx++;
@@ -512,14 +531,14 @@ static void handle_key_left(EditorState* state) {
             target->cursor_offset = target->text_len;
         }
     }
-    //3. 왼쪽 형제 노드가 있다면 그 노드의 끝으로 이동
+    // 3. 왼쪽 형제 노드가 있다면 그 노드의 끝으로 이동
     else if (cur->prev) {
         state->current = cur->prev;
         if (state->current->type == ED_NODE_TEXT) {
             state->current->cursor_offset = state->current->text_len;
         }
     }
-    //4. 구조 노드(분수, 루트, 시그마, 정적분 등)의 안쪽 슬롯에 들어있을 때, 왼쪽으로 한 슬롯씩 이전 칸으로 이동
+    // 4. 구조 노드 안쪽 슬롯에 들어있을 때 이전 슬롯으로 이동
     else if (cur->parent && cur->parent->type != ED_NODE_ROOT) {
         EditorNode* head = get_head_sibling(cur);
         int moved = 0;
@@ -529,32 +548,65 @@ static void handle_key_left(EditorState* state) {
                 while (prev_slot && prev_slot->next) prev_slot = prev_slot->next;
                 state->current = prev_slot;
                 if (prev_slot->type == ED_NODE_TEXT) prev_slot->cursor_offset = prev_slot->text_len;
+                // 상위 슬롯으로 빠져나갈 때 임시 빈 TEXT 노드 정리
+                if (cur->type == ED_NODE_TEXT && cur->text_len == 0) {
+                    unlink_empty_text_with_next(cur);
+                }
                 moved = 1;
                 break;
             }
         }
-        //5. 첫 번째 슬롯(children[0]) 맨 앞이었다면 구조 바깥 왼쪽 형제(예: "2sum"의 "2") 끝으로 탈출
-        if (!moved && cur->parent->prev) {
-            state->current = cur->parent->prev;
-            if (state->current->type == ED_NODE_TEXT) { state->current->cursor_offset = state->current->text_len; }
+        // 5. 첫 번째 슬롯(children[0]) 맨 앞이었다면 구조 노드 바깥 왼쪽으로 탈출
+        if (!moved) {
+            if (cur->parent->prev) {
+                state->current = cur->parent->prev;
+                if (state->current->type == ED_NODE_TEXT) {
+                    state->current->cursor_offset = state->current->text_len;
+                }
+            }
+            else {
+                // 왼쪽 형제가 없으면 구조 노드 바로 앞에 임시 빈 TEXT 노드 삽입
+                EditorNode* lead = create_editor_node(ED_NODE_TEXT);
+                if (lead) {
+                    insert_node_before(cur->parent, lead);
+                    state->current = lead;
+                }
+            }
         }
     }
-
+    // 6. 루트 맨 앞이 심볼(\pi 등)인 경우에도 심볼 앞으로 이동 가능하게 처리
+    else if (cur->type == ED_NODE_SYMBOL && !cur->prev) {
+        EditorNode* lead = create_editor_node(ED_NODE_TEXT);
+        if (lead) {
+            insert_node_before(cur, lead);
+            state->current = lead;
+        }
+    }
 }
 static void handle_key_right(EditorState* state) {
     EditorNode* cur = state->current;
-    // 텍스트 노드 내부라면 오프셋만 오른쪽으로 이동
+    // 1. 텍스트 노드 내부라면 오프셋만 오른쪽으로 이동
     if (cur->type == ED_NODE_TEXT && cur->cursor_offset < cur->text_len) {
         cur->cursor_offset++;
     }
-    // 오른쪽 형제 노드가 있다면 그 노드의 시작으로 이동
+    // 2. 오른쪽 형제 노드가 있다면 이동 (구조 노드면 첫 슬롯 진입)
     else if (cur->next) {
-        state->current = cur->next;
+        EditorNode* next_node = cur->next;
+        if (next_node->child_count > 0 && next_node->children[0] != NULL) {
+            state->current = next_node->children[0];
+        }
+        else {
+            state->current = next_node;
+        }
         if (state->current->type == ED_NODE_TEXT) {
             state->current->cursor_offset = 0;
         }
+        // 임시 빈 TEXT 노드를 오른쪽으로 빠져나갈 때 정리
+        if (cur->type == ED_NODE_TEXT && cur->text_len == 0) {
+            unlink_empty_text_with_next(cur);
+        }
     }
-    // 구조 노드 내부에서 다음 칸으로 넘어가고, 마지막 칸까지 다 채웠으면 구조 바깥으로 탈출
+    // 3. 구조 노드 내부에서 다음 칸으로 이동, 마지막 칸 끝이면 구조 바깥으로 탈출
     else if (cur->parent && cur->parent->type != ED_NODE_ROOT) {
         EditorNode* head = get_head_sibling(cur);
         int moved = 0;
@@ -567,7 +619,7 @@ static void handle_key_right(EditorState* state) {
             }
         }
         if (!moved) {
-            state->current = cur->parent; // 마지막 슬롯 끝이면 구조 바깥으로 탈출
+            state->current = cur->parent;
         }
     }
 }
@@ -627,6 +679,40 @@ static void handle_key_backspace(EditorState* state) {
     }
 }
 
+// 노드 target 바로 왼쪽(prev)에 new_node 삽입 (슬롯 첫 노드면 부모 children 포인터 갱신)
+static void insert_node_before(EditorNode* target, EditorNode* new_node) {
+    if (!target || !new_node) return;
+
+    new_node->parent = target->parent;
+    new_node->prev = target->prev;
+    new_node->next = target;
+
+    if (target->prev) {
+        target->prev->next = new_node;
+    }
+    else {
+        replace_parent_slot_ptr(target->parent, target, new_node);
+    }
+    target->prev = new_node;
+}
+
+// 커서가 벗어날 때 next가 있는 임시 빈 TEXT 노드를 안전하게 제거
+static void unlink_empty_text_with_next(EditorNode* node) {
+    if (!node || node->type != ED_NODE_TEXT || node->text_len != 0 || !node->next) return;
+
+    EditorNode* next_node = node->next;
+    next_node->prev = node->prev;
+
+    if (node->prev) {
+        node->prev->next = next_node;
+    }
+    else {
+        replace_parent_slot_ptr(node->parent, node, next_node);
+    }
+    node->next = NULL; // 연쇄 해제 방지
+    free_editor_node_recursive(node);
+}
+
 // 커서 바로 앞의 문자 1개 삭제
 static void text_node_delete_char_before(EditorNode* node) {
     if (!node || node->type != ED_NODE_TEXT || node->cursor_offset <= 0) return;
@@ -680,7 +766,7 @@ static void collect_cursor_stops(const EditorNode* node, double* cur_x, int y_ti
         }
         *cur_x += 0.4;
     }
-    else if (node->type == ED_NODE_INT || node->type == ED_NODE_SUM) {
+    else if (node->type == ED_NODE_INT || node->type == ED_NODE_SUM || node->type == ED_NODE_PROD) {
         *cur_x += 1.2; // 기호 폭
         double sub_x = *cur_x, sup_x = *cur_x;
         collect_cursor_stops(node->children[0], &sub_x, y_tier - 1, stops, count, max_stops);
@@ -730,6 +816,16 @@ static void collect_cursor_stops(const EditorNode* node, double* cur_x, int y_ti
     }
 }
 
+// 슬롯의 개수를 능동적으로 결정하는 내부 헬퍼
+static int get_default_slot_count(ENType type) {
+    switch (type) {
+    case ED_NODE_FRAC: case ED_NODE_POW: case ED_NODE_NTHROOT: case ED_NODE_LOGBASE:
+    case ED_NODE_INDEF_INT: case ED_NODE_RESTRICTED: return 2;
+    case ED_NODE_DIFF: case ED_NODE_LIM: case ED_NODE_SUM:case ED_NODE_PROD: return 3;
+    case ED_NODE_INT: return 4;
+    default: return 1; }
+}
+
 // 문자열 버퍼에 안전하게 이어 붙이는 내부 헬퍼
 static void ed_append_str(char* buf, size_t buf_size, const char* str) {
     if (!buf || !str || buf_size == 0) return;
@@ -737,6 +833,109 @@ static void ed_append_str(char* buf, size_t buf_size, const char* str) {
     if (cur_len < buf_size - 1) {
         strncat_s(buf, buf_size, str, _TRUNCATE);
     }
+}
+
+// 괄호 자동 완성 헬퍼
+static int is_simple_number_or_single_var(const char* s, int len) {
+    if (!s || len <= 0) return 0;
+    if (len == 1 && isalpha((unsigned char)s[0])) return 1;
+    int has_digit = 0;
+    for (int i = 0; i < len; i++) {
+        if (isdigit((unsigned char)s[i])) has_digit = 1;
+        else if (s[i] != '.') return 0;
+    }
+    return has_digit;
+}
+static int node_needs_pow_base_parens(const EditorNode* base) {
+    if (!base) return 0;
+    if (base->next == NULL) {
+        if (base->type == ED_NODE_PLACEHOLDER ||
+            base->type == ED_NODE_SYMBOL ||
+            base->type == ED_NODE_PAREN ||
+            base->type == ED_NODE_ABS) {
+            return 0; // 이미 시각적으로 묶였거나 단일 기호/빈칸
+        }
+        if (base->type == ED_NODE_TEXT) {
+            return !is_simple_number_or_single_var(base->text, base->text_len);
+        }
+        return 1; // FRAC, POW, SQRT 등
+    }
+    return 1; // 여러 노드가 이어진 복합식
+}
+static void insert_auto_paren(EditorState* state) {
+    if (!state || !state->current) return;
+    EditorNode* paren_node = create_struct_node(ED_NODE_PAREN, 1);
+    if (!paren_node) return;
+
+    EditorNode* cur = state->current;
+    if (cur->type == ED_NODE_PLACEHOLDER ||
+        (cur->type == ED_NODE_TEXT && cur->text_len == 0 && cur->next)) {
+        replace_node_in_place(cur, paren_node);
+    }
+    else if (cur->type == ED_NODE_TEXT) {
+        if (cur->cursor_offset == 0) {
+            insert_node_before(cur, paren_node);
+        }
+        else if (cur->cursor_offset == cur->text_len) {
+            insert_node_after(cur, paren_node);
+        }
+        else {
+            // 텍스트 중간에서 '(' 입력 시 좌/우 분할
+            int split = cur->cursor_offset;
+            EditorNode* right_txt = create_editor_node(ED_NODE_TEXT);
+            if (!right_txt) {
+                free_editor_node_recursive(paren_node);
+                return;
+            }
+            for (int i = split; i < cur->text_len; i++) {
+                text_node_insert_char(right_txt, cur->text[i]);
+            }
+            right_txt->cursor_offset = 0;
+            cur->text[split] = '\0';
+            cur->text_len = split;
+            insert_node_after(cur, paren_node);
+            insert_node_after(paren_node, right_txt);
+        }
+    }
+    else {
+        insert_node_after(cur, paren_node);
+    }
+
+    state->current = paren_node->children[0];
+}
+static int handle_close_paren(EditorState* state) {
+    if (!state || !state->current) return 0;
+    EditorNode* p = state->current;
+
+    if (p->type == ED_NODE_TEXT && p->cursor_offset < p->text_len) {
+        return 0;
+    }
+
+    // 현재 슬롯 끝에서 상위 노드로 올라가며 가장 가까운 ED_NODE_PAREN 탈출
+    // 예: sin(t^2|) 상태에서 ')' 입력 시 바로 sin(t^2)| 로 이동
+    while (p && p->parent && p->parent->type != ED_NODE_ROOT) {
+        if (p->next != NULL) break;
+
+        if (p->parent->type == ED_NODE_PAREN) {
+            EditorNode* paren_node = p->parent;
+            if (p->type == ED_NODE_TEXT && p->text_len == 0 && p->prev) {
+                p->prev->next = NULL;
+                p->next = NULL;
+                free_editor_node_recursive(p);
+            }
+            state->current = paren_node;
+            return 1;
+        }
+
+        int last_idx = p->parent->child_count - 1;
+        if (last_idx >= 0 && p->parent->children[last_idx] == get_head_sibling(p)) {
+            p = p->parent;
+        }
+        else {
+            break;
+        }
+    }
+    return 0;
 }
 
 // 재귀 순회하며 커서('|')와 빈칸('\square')이 포함된 LaTeX 생성
@@ -777,9 +976,10 @@ static void serialize_node_to_latex(const EditorState* state, const EditorNode* 
         if (state->current == node) ed_append_str(buf, buf_size, "|"); // 구조 바로 뒤 커서
     }
     else if (node->type == ED_NODE_POW) {
-        ed_append_str(buf, buf_size, "{");
+        int wrap = node_needs_pow_base_parens(node->children[0]);
+        ed_append_str(buf, buf_size, wrap ? "{\\left(" : "{");
         serialize_node_to_latex(state, node->children[0], buf, buf_size);
-        ed_append_str(buf, buf_size, "}^{");
+        ed_append_str(buf, buf_size, wrap ? "\\right)}^{" : "}^{");
         serialize_node_to_latex(state, node->children[1], buf, buf_size);
         ed_append_str(buf, buf_size, "}");
         if (state->current == node) ed_append_str(buf, buf_size, "|");
@@ -869,6 +1069,16 @@ static void serialize_node_to_latex(const EditorState* state, const EditorNode* 
         ed_append_str(buf, buf_size, "\\right)");
         if (state->current == node) ed_append_str(buf, buf_size, "|");
     }
+    else if (node->type == ED_NODE_PROD) {
+        ed_append_str(buf, buf_size, "\\prod_{");
+        serialize_node_to_latex(state, node->children[0], buf, buf_size);
+        ed_append_str(buf, buf_size, "}^{");
+        serialize_node_to_latex(state, node->children[1], buf, buf_size);
+        ed_append_str(buf, buf_size, "}\\left(");
+        serialize_node_to_latex(state, node->children[2], buf, buf_size);
+        ed_append_str(buf, buf_size, "\\right)");
+        if (state->current == node) ed_append_str(buf, buf_size, "|");
+        }
     else if (node->type == ED_NODE_INT) {
         ed_append_str(buf, buf_size, "\\int_{");
         serialize_node_to_latex(state, node->children[0], buf, buf_size);
@@ -886,7 +1096,7 @@ static void serialize_node_to_latex(const EditorState* state, const EditorNode* 
         serialize_node_to_latex(state, node->children[1], buf, buf_size);
         ed_append_str(buf, buf_size, "\\right)");
         if (state->current == node) ed_append_str(buf, buf_size, "|");
-    }
+        }
     else if (node->type == ED_NODE_PIECEWISE) {
         int rows = node->child_count / 2;
         if (rows < 2) rows = 2;
@@ -1012,6 +1222,27 @@ static int serialize_node_to_plain(const EditorNode* node, char* buf, size_t buf
         if (!serialize_node_to_plain(node->children[2], buf, buf_size)) return 0;
         ed_append_str(buf, buf_size, ")");
     }
+    else if (node->type == ED_NODE_PROD) {
+        char lower_buf[128] = { 0 };
+        if (!serialize_node_to_plain(node->children[0], lower_buf, sizeof(lower_buf))) return 0;
+        char* eq = strchr(lower_buf, '=');
+        ed_append_str(buf, buf_size, "prod(");
+        if (eq) {
+            *eq = '\0';
+            ed_append_str(buf, buf_size, lower_buf);
+            ed_append_str(buf, buf_size, ", ");
+            ed_append_str(buf, buf_size, eq + 1);
+        }
+        else {
+            ed_append_str(buf, buf_size, "k, ");
+            ed_append_str(buf, buf_size, lower_buf);
+        }
+        ed_append_str(buf, buf_size, ", ");
+        if (!serialize_node_to_plain(node->children[1], buf, buf_size)) return 0;
+        ed_append_str(buf, buf_size, ", ");
+        if (!serialize_node_to_plain(node->children[2], buf, buf_size)) return 0;
+        ed_append_str(buf, buf_size, ")");
+        }
     else if (node->type == ED_NODE_INT) {
         ed_append_str(buf, buf_size, "int(");
         if (!serialize_node_to_plain(node->children[0], buf, buf_size)) return 0;
@@ -1117,6 +1348,9 @@ void editor_insert_char(EditorState* state, char ch) {
         return;
     }
     
+    if (ch == '(') { insert_auto_paren(state); return; }
+    if (ch == ')') { handle_close_paren(state); return; } // 짝 없는 ')' 무시
+
     // 0. /, ^를 입력해도 2D 분수 노드 삽입
     if (ch == '/') {editor_insert_struct(state, ED_NODE_FRAC); return; }
     if (ch == '^') { insert_pow_with_base(state); return; }
@@ -1154,15 +1388,19 @@ void editor_insert_struct(EditorState* state, ENType struct_type) {
     if (struct_type == ED_NODE_PIECEWISE) { editor_insert_piecewise(state, 2); return; }
 
     //슬롯 개수 설정 (분수,지수,분기면 2/ 루트같은 연산자는 1)
-    int slot_count = (struct_type == ED_NODE_FRAC || struct_type == ED_NODE_POW ||
-        struct_type == ED_NODE_RESTRICTED) ? 2 : 1;
+    int slot_count = get_default_slot_count(struct_type);
 
     EditorNode* s_node = create_struct_node(struct_type, slot_count);
     if (!s_node) return;
 
     EditorNode* cur = state->current;
-    if (cur->type == ED_NODE_PLACEHOLDER) replace_node_in_place(cur, s_node);
-    else insert_node_after(cur, s_node);
+    if (cur->type == ED_NODE_PLACEHOLDER ||
+        (cur->type == ED_NODE_TEXT && cur->text_len == 0 && cur->next)) {
+        replace_node_in_place(cur, s_node);
+    }
+    else {
+        insert_node_after(cur, s_node);
+    }
 
     state->current = s_node->children[0];
 }

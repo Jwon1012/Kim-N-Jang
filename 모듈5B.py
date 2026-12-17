@@ -9,13 +9,15 @@ from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QLineEdit, QFrame, QMessageBox
 )
-
+from matplotlib.path import Path as MplPath
+from matplotlib.patches import PathPatch
+from matplotlib.transforms import Bbox
 import matplotlib
 matplotlib.use("QtAgg")
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 
-# region 1. C 엔진 (CalcTechCProject.dll - 모듈 1B) 바인딩
+# 1. C 엔진 (CalcTechCProject.dll - 모듈 1B) 바인딩
 
 ED_KEY_LEFT      = 1
 ED_KEY_RIGHT     = 2
@@ -45,7 +47,7 @@ def load_calctech_dll() -> ctypes.CDLL:
 
     dll = ctypes.CDLL(str(dll_path))
     _bind_editor_signatures(dll)
-    print("로드된 dll: ", Path)
+    print(dll_path)
     return dll
 
 def _bind_editor_signatures(dll: ctypes.CDLL) -> None:
@@ -76,38 +78,62 @@ def _bind_editor_signatures(dll: ctypes.CDLL) -> None:
     dll.editor_click_at.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.c_double]
     dll.editor_click_at.restype = None
 
-# endregion
-
 # 2. 모듈 5B 독립형 WYSIWYG 수식 편집기 위젯
 # ※WYSIWYG: What You See Is What You Get의 줄임말
 # 추후 모듈 5A에 그대로 끼워 넣을 수 있도록 캡슐화
 class FormulaEditorWidget(QWidget):
     # Enter로 수식이 확정되었을 때 모듈 1A·5A로 전달할 평문 수식 시그널
     formulaConfirmed = pyqtSignal(str)
-    heightChanged = pyqtSignal(int)  # 분기 입력 시 높이 전달용
+    heightChanged = pyqtSignal(int)
     tabPressed = pyqtSignal()
-    visibilityToggled = pyqtSignal(bool)  
-    analysisToggled = pyqtSignal(bool)  # 개별 함수 심화분석(특징점·점근선·도함수) 토글
-    
+    visibilityToggled = pyqtSignal(bool)
+    analysisToggled = pyqtSignal(bool)
+    textChanged = pyqtSignal()      
+    escapePressed = pyqtSignal()    
+    incompleteSlot = pyqtSignal(str)
 
-    def __init__(self, dll: ctypes.CDLL, curve_color: str = "#2196f3", default_analysis: bool = True, parent=None):
+    def __init__(self, dll: ctypes.CDLL, curve_color: str = "#2196f3", 
+    default_analysis: bool = True, show_toolbar: bool = True, read_only: bool = False, parent=None):
         super().__init__(parent)
         self.dll = dll
         self.curve_color = curve_color
         self.is_curve_visible = True
         self.is_analysis_active = default_analysis
+        self.show_toolbar = show_toolbar
         self.ed_state = self.dll.editor_create()
         self.text_artist = None
-        self.is_all_selected = False  # Ctrl+A 전체 선택 상태
+        self.is_all_selected = False
         self.dark_mode = True
+        self._override_latex: str | None = None
+        self._desired_h = 110 if show_toolbar else 74
+        self._has_warning = False
 
+        from PyQt6.QtWidgets import QSizePolicy
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.installEventFilter(self)
+        self.read_only = read_only
 
         self._init_ui()
         self.canvas.mpl_connect("button_press_event", self._on_canvas_click)
+        self._apply_canvas_height(74, emit_signal=False)
         self.refresh_preview()
-        self.canvas_frame.setFixedHeight(74)
+
+    def desired_height(self) -> int:
+        return self._desired_h
+
+    def _apply_canvas_height(self, canvas_h: int, emit_signal: bool = True):
+        canvas_h = max(74, min(240, int(canvas_h)))
+        toolbar_h = 34 if self.show_toolbar else 0
+        total_h = canvas_h + toolbar_h
+
+        if self.canvas_frame.height() != canvas_h or self._desired_h != total_h:
+            self.canvas_frame.setFixedHeight(canvas_h)
+            self._desired_h = total_h
+            self.setFixedHeight(total_h)
+            self.updateGeometry()
+            if emit_signal:
+                self.heightChanged.emit(total_h)
 
     def focusNextPrevChild(self, next_child: bool) -> bool:
         return False  # Qt 기본 Tab 포커스 이동 차단
@@ -116,19 +142,54 @@ class FormulaEditorWidget(QWidget):
         raw = self.get_raw_latex()
         return raw.replace("|", "").replace("\\square", "{}")
 
-    def get_plain_expr(self) -> str:
+    def set_warning(self, active: bool):
+        active = bool(active)
+        if self._has_warning == active:
+            return
+        self._has_warning = active
+        if active:
+            self.canvas_frame.setStyleSheet(
+                "background-color: #1e1e1e; border: 2px solid #f59e0b; border-radius: 6px;"
+            )
+        else:
+            self.canvas_frame.setStyleSheet(
+                "background-color: #1e1e1e; border: 1px solid #3c3c3c; border-radius: 6px;"
+            )
+
+    def has_content(self) -> bool:
+        """빈칸(□) 유무와 무관하게 입력된 내용이 있는지 안전하게 판별"""
+        return bool(self._strip_cursor_only(self.get_raw_latex()).strip())
+
+    def try_get_plain_expr(self) -> tuple[bool, str]:
+        """ValueError를 던지지 않고 (성공여부, 평문 수식 또는 경고문구) 반환"""
         if not self.ed_state:
-            return ""
-        raw = self.get_raw_latex().replace("|", "").replace("\\square", "").strip()
+            return True, ""
+        # \left|, \right| 절댓값 기호가 지워지지 않도록 _strip_cursor_only 사용
+        raw = self._strip_cursor_only(self.get_raw_latex()).replace("\\square", "").strip()
         if not raw:
-            return ""
+            return True, ""
         out_buf = ctypes.create_string_buffer(1024)
         ok = self.dll.editor_to_plain_expr(self.ed_state, out_buf, len(out_buf))
         if not ok:
-            raise ValueError("수식에 아직 채워지지 않은 빈칸(□)이 남아있습니다.")
-        return out_buf.value.decode("utf-8", errors="replace")
+            return False, "수식에 아직 채워지지 않은 빈칸(□)이 남아있습니다."
+        plain = (
+            out_buf.value.decode("utf-8", errors="replace")
+            .replace("restrict(", "Restrict(")
+            .replace("piecewise(", "Piecewise(")
+        )
+        return True, plain
+
+    def get_plain_expr(self) -> str:
+        ok, res = self.try_get_plain_expr()
+        if not ok:
+            raise ValueError(res)
+        return res
     
     def _on_canvas_click(self, event):
+        if self.read_only:
+            return
+        if self._override_latex is not None:
+            self._override_latex = None
         self.setFocus()
         self.is_all_selected = False
         if event.button != 1 or event.inaxes != self.ax or self.text_artist is None:
@@ -151,16 +212,16 @@ class FormulaEditorWidget(QWidget):
     def _init_ui(self):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
+        layout.setSpacing(6)
 
-        # (1) 상단 퀵 구조 삽입 버튼 바 + 계산 결과 배지
-        toolbar = QHBoxLayout()
+        self.toolbar_widget = QWidget()
+        toolbar = QHBoxLayout(self.toolbar_widget)
         toolbar.setContentsMargins(0, 0, 0, 0)
 
-        btn_reset = QPushButton("초기화 (Esc)")
-        btn_reset.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        btn_reset.clicked.connect(self.reset_editor)
-        toolbar.addWidget(btn_reset)
+        self.btn_reset = QPushButton("초기화 (Esc)")
+        self.btn_reset.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_reset.clicked.connect(self.reset_editor)
+        toolbar.addWidget(self.btn_reset)
         toolbar.addStretch()
 
         self._calc_symbolic = None
@@ -179,19 +240,12 @@ class FormulaEditorWidget(QWidget):
         self.btn_result.clicked.connect(self._toggle_result_format)
         toolbar.addWidget(self.btn_result)
 
-        self.btn_analysis = QPushButton("분석")
-        self.btn_analysis.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.btn_analysis.setToolTip("이 함수의 특징점·주기·점근선·도함수 분석 표시 전환")
-        self.btn_analysis.clicked.connect(self._toggle_analysis)
-        self._update_analysis_button_style()
-
         self.btn_vis = QPushButton("● 표시")
         self.btn_vis.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_vis.setToolTip("캔버스에서 이 함수 그래프 표시/숨김 전환")
         self.btn_vis.clicked.connect(self._toggle_curve_visibility)
         self._update_vis_button_style()
         toolbar.addWidget(self.btn_vis)
-        layout.addLayout(toolbar)
 
         self.btn_analysis = QPushButton("분석")
         self.btn_analysis.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -200,14 +254,16 @@ class FormulaEditorWidget(QWidget):
         self._update_analysis_button_style()
         toolbar.addWidget(self.btn_analysis)
 
-        # (2) 실시간 2D LaTeX 조판 캔버스
+        self.toolbar_widget.setVisible(self.show_toolbar)
+        layout.addWidget(self.toolbar_widget)
+
         self.canvas_frame = QFrame()
         self.canvas_frame.setFrameShape(QFrame.Shape.StyledPanel)
         self.canvas_frame.setStyleSheet("background-color: #1e1e1e; border: 1px solid #3c3c3c; border-radius: 6px;")
         canvas_layout = QVBoxLayout(self.canvas_frame)
         canvas_layout.setContentsMargins(4, 4, 4, 4)
 
-        self.fig = Figure(figsize=(7, 1.8), dpi=110)
+        self.fig = Figure(figsize=(6, 0.7), dpi=110)
         self.fig.patch.set_facecolor("#1e1e1e")
         self.ax = self.fig.add_subplot(111)
         self.ax.set_facecolor("#1e1e1e")
@@ -288,6 +344,7 @@ class FormulaEditorWidget(QWidget):
             )
 
     def reset_editor(self):
+        self._override_latex = None
         if self.ed_state:
             self.dll.editor_free(self.ed_state)
         self.ed_state = self.dll.editor_create()
@@ -301,53 +358,428 @@ class FormulaEditorWidget(QWidget):
         self.setFocus()
 
     def get_raw_latex(self) -> str:
+        if self._override_latex is not None:
+            return self._override_latex
         buf = ctypes.create_string_buffer(2048)
         self.dll.editor_to_latex(self.ed_state, buf, len(buf))
         return buf.value.decode("utf-8", errors="replace")
 
+    def set_latex(self, latex_str: str):
+        latex_str = latex_str.replace(r"\;", r"\quad ")
+        latex_str = latex_str.replace("<=", r"\le ").replace(">=", r"\ge ")
+        self._override_latex = latex_str
+        self.refresh_preview()
+
+    def remove_mension_brackets(self, keyword_set: set[str] | dict) -> bool:
+        """_override_latex를 건드리지 않고 C 편집기(ed_state)에서 [키워드]만 직접 제거."""
+        if not self.ed_state or self.read_only:
+            return False
+        self._override_latex = None
+
+        kw_pat = re.compile(
+            r"(?:\\ |\s)*(?:\\left)?\[\s*\\?([a-zA-Z0-9_=+\-κ()]+)(?::(\d+))?\s*(?:\\right)?\]+"
+        )
+
+        def _strip_cursor(tex: str) -> tuple[str, int]:
+            safe = tex.replace(r"\left|", "@@LA@@").replace(r"\right|", "@@RA@@")
+            pos = safe.find("|")
+            no_cur = safe.replace("|", "")
+            restored = no_cur.replace("@@LA@@", r"\left|").replace("@@RA@@", r"\right|")
+            if pos != -1:
+                prefix_restored = safe[:pos].replace("@@LA@@", r"\left|").replace("@@RA@@", r"\right|")
+                cur_idx = len(prefix_restored)
+            else:
+                cur_idx = -1
+            return restored, cur_idx
+
+        def _norm(tex: str) -> str:
+            return re.sub(r"(\\ |\s)+", "", tex)
+
+        def _cursor_at_target_end(tex: str) -> bool:
+            c_tex, c_idx = _strip_cursor(tex)
+            if c_idx == -1:
+                return False
+            return any(
+                m.group(1).lower().strip() in keyword_set and m.end() == c_idx
+                for m in kw_pat.finditer(c_tex)
+            )
+
+        removed_any = False
+        for _ in range(5):
+            raw0 = self.get_raw_latex()
+            clean0, _ = _strip_cursor(raw0)
+
+            target_match = next(
+                (m for m in kw_pat.finditer(clean0) if m.group(1).lower().strip() in keyword_set),
+                None,
+            )
+            if target_match is None:
+                break
+
+            expected_clean = (clean0[:target_match.start()] + clean0[target_match.end():]).strip()
+            expected_norm = _norm(expected_clean)
+            if not expected_norm:
+                self.reset_editor()
+                removed_any = True
+                break
+
+            found = _cursor_at_target_end(raw0)
+            if not found:
+                prev = raw0
+                for _ in range(512):
+                    self.dll.editor_handle_key(self.ed_state, ED_KEY_RIGHT)
+                    cur = self.get_raw_latex()
+                    if _cursor_at_target_end(cur):
+                        found = True
+                        break
+                    if cur == prev:
+                        break
+                    prev = cur
+
+            if not found:
+                prev = self.get_raw_latex()
+                for _ in range(512):
+                    self.dll.editor_handle_key(self.ed_state, ED_KEY_LEFT)
+                    cur = self.get_raw_latex()
+                    if _cursor_at_target_end(cur):
+                        found = True
+                        break
+                    if cur == prev:
+                        break
+                    prev = cur
+
+            if not found:
+                break
+
+            max_bs = len(target_match.group(0)) + 6
+            prev = self.get_raw_latex()
+            deleted_ok = False
+            for _ in range(max_bs):
+                self.dll.editor_handle_key(self.ed_state, ED_KEY_BACKSPACE)
+                cur = self.get_raw_latex()
+                cur_clean, _ = _strip_cursor(cur)
+                if _norm(cur_clean) == expected_norm:
+                    deleted_ok = True
+                    removed_any = True
+                    break
+                if cur == prev:
+                    break
+                prev = cur
+
+            if not deleted_ok:
+                break
+
+        self.is_all_selected = False
+        self.refresh_preview()
+        return removed_any
+    
     def focusInEvent(self, event):
         super().focusInEvent(event)
+        if self._override_latex is not None and not self.read_only: self._override_latex = None
         self.refresh_preview()
 
     def focusOutEvent(self, event):
         super().focusOutEvent(event)
         self.refresh_preview()
 
+    @staticmethod
+    def _sanitize_mathtext_line(expr: str) -> str:
+        """단일 행 수식을 Matplotlib mathtext 호환 문법으로 안전하게 정규화"""
+    
+        # 1. Matplotlib 미지원 공백 명령어(\;, \:, \quad 등) 및 부등호 치환
+        # 2. Matplotlib 지원 공백 명령어(\;, \,) 유지 및 부등호 치환
+        s = (
+            expr.replace(r"\left|", "@@LEFT_ABS@@")
+            .replace(r"\right|", "@@RIGHT_ABS@@")
+            .replace("[|]", "@@CURSOR_SLOT@@")
+            .replace("[]", "@@EMPTY_SLOT@@")
+            .replace("|", "@@CURSOR@@")
+            .replace("@@LEFT_ABS@@", r"\left|")
+            .replace("@@RIGHT_ABS@@", r"\right|")
+        )
+        s = re.sub(r"<\s*=", r"\\leq ", s)
+        s = re.sub(r">\s*=", r"\\geq ", s)
+        s = re.sub(r"!\s*=", r"\\neq ", s)
+        s = re.sub(
+            r"\\(?:text|operatorname)\{([^{}]*)\}",
+            lambda m: r"\mathrm{" + m.group(1).replace(" ", r"\ ") + "}",
+            s,
+        )
+        # 빈 위/아래첨자(^{}, _{}) 제거
+        s = re.sub(r"([\^_])\{\s*\}", "", s)
+
+        # 2. 커서를 Matplotlib 지원 토큰(\mathrm{|})으로 복원
+        s = (
+            s.replace("@@CURSOR_SLOT@@", r"[\,\mathrm{|}\,]")
+            .replace("@@EMPTY_SLOT@@", r"[\;\;]")
+            .replace("@@CURSOR@@", r"{\mathrm{|}}")
+        )
+
+        # 3. 미완성 부등호/연산자 뒤에 바로 \right)나 끝이 오면 빈 상자({}) 보충
+        s = re.sub(
+            r"(\\le|\\ge|\\neq|<|>|=|\+|-)\s*(?=\\right\)|$)",
+            r"\1 {}",
+            s,
+        )
+        return s.strip()
+    
+    @staticmethod
+    def _extract_substack(latex_str: str):
+        """\\left\\{ \\substack{ row1 \\\\ row2 ... } \\right. 구조 분리"""
+        target = r"\substack{"
+        start = latex_str.find(target)
+        if start == -1:
+            return None
+
+        pos = start + len(target)
+        depth = 1
+        i = pos
+        while i < len(latex_str) and depth > 0:
+            if latex_str[i] == "{" and (i == 0 or latex_str[i - 1] != "\\"):
+                depth += 1
+            elif latex_str[i] == "}" and (i == 0 or latex_str[i - 1] != "\\"):
+                depth -= 1
+            i += 1
+
+        if depth != 0:
+            return None
+
+        prefix = re.sub(r"\\left\\\{\s*$", "", latex_str[:start]).strip()
+        suffix = re.sub(r"^\s*\\right\.", "", latex_str[i:]).strip()
+        inner = latex_str[pos : i - 1].strip()
+
+        # 중괄호 깊이 0인 위치의 '\\' 기준으로만 행 분리
+        rows = []
+        buf = []
+        d = 0
+        k = 0
+        while k < len(inner):
+            ch = inner[k]
+            if ch == "{" and (k == 0 or inner[k - 1] != "\\"):
+                d += 1
+                buf.append(ch)
+                k += 1
+            elif ch == "}" and (k == 0 or inner[k - 1] != "\\"):
+                d -= 1
+                buf.append(ch)
+                k += 1
+            elif d == 0 and inner[k : k + 2] == r"\\":
+                rows.append("".join(buf).strip())
+                buf = []
+                k += 2
+            else:
+                buf.append(ch)
+                k += 1
+        rows.append("".join(buf).strip())
+
+        return prefix, [r if r else "[]" for r in rows], suffix
+
+    def _draw_curly_brace(self, x: float, y_bot: float, y_top: float, width: float):
+        """다단 분기용 벡터 왼쪽 중괄호({)를 Axes 좌표계에 직접 렌더링"""
+        h = y_top - y_bot
+        y_mid = (y_bot + y_top) * 0.5
+        stem_x = x + 0.48 * width
+
+        verts = [
+            (x + width, y_top),
+            (x + 0.45 * width, y_top),
+            (stem_x, y_top - 0.05 * h),
+            (stem_x, y_top - 0.15 * h),
+            (stem_x, y_mid + 0.10 * h),
+            (stem_x, y_mid + 0.04 * h),
+            (x + 0.25 * width, y_mid + 0.01 * h),
+            (x, y_mid),
+            (x + 0.25 * width, y_mid - 0.01 * h),
+            (stem_x, y_mid - 0.04 * h),
+            (stem_x, y_mid - 0.10 * h),
+            (stem_x, y_bot + 0.15 * h),
+            (stem_x, y_bot + 0.05 * h),
+            (x + 0.45 * width, y_bot),
+            (x + width, y_bot),
+        ]
+        codes = [
+            MplPath.MOVETO,
+            MplPath.CURVE4, MplPath.CURVE4, MplPath.CURVE4,
+            MplPath.LINETO,
+            MplPath.CURVE4, MplPath.CURVE4, MplPath.CURVE4,
+            MplPath.CURVE4, MplPath.CURVE4, MplPath.CURVE4,
+            MplPath.LINETO,
+            MplPath.CURVE4, MplPath.CURVE4, MplPath.CURVE4,
+        ]
+        patch = PathPatch(
+            MplPath(verts, codes),
+            facecolor="none",
+            edgecolor="#ffffff",
+            linewidth=1.6,
+            capstyle="round",
+            transform=self.ax.transAxes,
+        )
+        self.ax.add_patch(patch)
+
+    @staticmethod
+    def _strip_cursor_only(latex: str) -> str:
+        # \left|, \right|는 보호하고 커서용 |만 제거
+        return (
+            latex.replace(r"\left|", "@@LEFT_ABS@@")
+            .replace(r"\right|", "@@RIGHT_ABS@@")
+            .replace("|", "")
+            .replace("@@LEFT_ABS@@", r"\left|")
+            .replace("@@RIGHT_ABS@@", r"\right|")
+        )
+    
     def refresh_preview(self):
-        raw_latex = self.get_raw_latex()
+        raw_latex = self.get_raw_latex().strip()
         if raw_latex.startswith("f(x) = "):
             raw_latex = raw_latex[7:]
-        render_latex = raw_latex.replace("\\square", "[|]")
-        if not render_latex.strip():
-            render_latex = "[|]"
-        if not self.hasFocus():
-            render_latex = render_latex.replace("|", "")
 
-        line_count = max(1, render_latex.count("\\\\") + 1)
-        font_sz = 14 if line_count >= 3 else (16 if line_count == 2 else 20)
+        is_editing = self.hasFocus() and (self._override_latex is None)
+        base_latex = raw_latex if is_editing else self._strip_cursor_only(raw_latex)
+        if not base_latex.strip():
+            base_latex = "|" if is_editing else "[]"
 
         self.ax.clear()
         self.ax.set_facecolor("#1e1e1e")
         self.ax.axis("off")
 
-        try:
-            self.text_artist = self.ax.text(
-                0.03, 0.5, f"${render_latex}$",
-                color="#ffffff", fontsize=font_sz,
-                va="center", ha="left", transform=self.ax.transAxes
-            )
+        extracted = self._extract_substack(base_latex)
+
+        # ── 분기 A: 2단 이상 분기함수(\substack) -> 행별 개별 1줄 렌더링 + 벡터 중괄호 ──
+        if extracted is not None:
+            prefix, rows, suffix = extracted
+            n = max(1, len(rows))
+            font_sz = 15 if n >= 3 else 17
+
+            target_canvas_h = max(82, min(240, n * 30 + 26))
+            self._apply_canvas_height(target_canvas_h)
+
+            self.ax.clear()
+            self.ax.set_facecolor("#1e1e1e")
+            self.ax.axis("off")
+
             self.canvas.draw()
             renderer = self.canvas.get_renderer()
-            bbox = self.text_artist.get_window_extent(renderer=renderer)
+            inv = self.ax.transAxes.inverted()
+            bboxes = []
 
-            # 실제 렌더링된 수식 픽셀 높이에 상하 여백(28px)을 더해 프레임 높이 결정
+            cur_x = 0.03
+            if prefix:
+                p_clean = self._sanitize_mathtext_line(prefix)
+                try:
+                    p_artist = self.ax.text(
+                        cur_x, 0.5, f"${p_clean}$",
+                        color="#ffffff", fontsize=font_sz,
+                        va="center", ha="left", transform=self.ax.transAxes
+                    )
+                    self.canvas.draw()
+                    p_box = p_artist.get_window_extent(renderer=renderer)
+                    bboxes.append(p_box)
+                    cur_x = inv.transform((p_box.x1, p_box.y0))[0] + 0.012
+                except Exception:
+                    pass
+
+            fig_w_px = max(300, self.canvas.width())
+            brace_w = min(0.024, max(0.011, 11.0 / fig_w_px))
+            y_bot, y_top = 0.14, 0.86
+            self._draw_curly_brace(cur_x, y_bot, y_top, brace_w)
+
+            row_x = cur_x + brace_w + 0.014
+            step = (y_top - y_bot) / n
+            last_artist = None
+            max_row_x1 = row_x
+
+            for idx, r_raw in enumerate(rows):
+                y_pos = y_top - step * (idx + 0.5)
+                r_clean = self._sanitize_mathtext_line(r_raw)
+                drawn_row = False
+                for cand in (r_clean, r_clean.replace(r"\mathrm{|}", r"\,")):
+                    try:
+                        t_art = self.ax.text(
+                            row_x, y_pos, f"${cand}$",
+                            color="#ffffff", fontsize=font_sz,
+                            va="center", ha="left", transform=self.ax.transAxes
+                        )
+                        self.canvas.draw()
+                        r_box = t_art.get_window_extent(renderer=renderer)
+                        bboxes.append(r_box)
+                        max_row_x1 = max(max_row_x1, inv.transform((r_box.x1, r_box.y0))[0])
+                        last_artist = t_art
+                        drawn_row = True
+                        break
+                    except Exception:
+                        t_art.remove()
+                if not drawn_row:
+                    t_fb = self.ax.text(
+                        row_x, y_pos, r_raw.replace("|", "").replace("[]", "[  ]"),
+                        color="#e5e7eb", fontsize=font_sz - 2, family="Malgun Gothic",
+                        va="center", ha="left", transform=self.ax.transAxes,
+                        parse_math=False
+                    )
+                    self.canvas.draw()
+                    fb_box = t_fb.get_window_extent(renderer=renderer)
+                    bboxes.append(fb_box)
+                    max_row_x1 = max(max_row_x1, inv.transform((fb_box.x1, fb_box.y0))[0])
+                    last_artist = t_fb
+
+            if suffix:
+                s_clean = self._sanitize_mathtext_line(suffix)
+                for cand in (s_clean, s_clean.replace(r"{\mathrm{|}}", r"\,")):
+                    if not cand.strip():
+                        continue
+                    try:
+                        s_art = self.ax.text(
+                            max_row_x1 + 0.012, 0.5, f"${cand}$",
+                            color="#ffffff", fontsize=font_sz,
+                            va="center", ha="left", transform=self.ax.transAxes
+                        )
+                        self.canvas.draw()
+                        bboxes.append(s_art.get_window_extent(renderer=renderer))
+                        last_artist = s_art
+                        break
+                    except Exception:
+                        s_art.remove()
+
+            self.text_artist = last_artist
+            if self.is_all_selected and bboxes:
+                u = Bbox.union(bboxes)
+                ax_x0, ax_y0 = inv.transform((u.x0, u.y0))
+                ax_x1, ax_y1 = inv.transform((u.x1, u.y1))
+                self.ax.axvspan(
+                    ax_x0, ax_x1,
+                    ymin=max(0.0, ax_y0), ymax=min(1.0, ax_y1),
+                    transform=self.ax.transAxes,
+                    color="#264f78", alpha=0.55, zorder=0
+                )
+            self.canvas.draw_idle()
+            return
+        
+        # ── 분기 B: 일반 수식 및 1단 분기 -> 기존 단일 mathtext 렌더링 ──
+        s = self._sanitize_mathtext_line(base_latex)
+        drawn = False
+        for cand in (s, s.replace(r"{\mathrm{|}}", r"\,")):
+            if not cand.strip():
+                continue
+            try:
+                self.text_artist = self.ax.text(
+                    0.03, 0.5, f"${cand}$",
+                    color="#ffffff", fontsize=20,
+                    va="center", ha="left", transform=self.ax.transAxes
+                )
+                self.canvas.draw()
+                drawn = True
+                break
+            except Exception:
+                self.ax.clear()
+                self.ax.set_facecolor("#1e1e1e")
+                self.ax.axis("off")
+
+        if drawn and self.text_artist is not None:
+            renderer = self.canvas.get_renderer()
+            bbox = self.text_artist.get_window_extent(renderer=renderer)
             if bbox.height > 0:
                 target_canvas_h = max(74, min(220, int(bbox.height + 28)))
-                if self.canvas_frame.height() != target_canvas_h:
-                    self.canvas_frame.setFixedHeight(target_canvas_h)
-                    self.heightChanged.emit(target_canvas_h + 48)
-                    self.canvas.draw()
-
+                self._apply_canvas_height(target_canvas_h)
+                self.canvas.draw()
+                
             if self.is_all_selected and bbox.width > 0 and bbox.height > 0:
                 inv = self.ax.transAxes.inverted()
                 ax_x0, ax_y0 = inv.transform((bbox.x0, bbox.y0))
@@ -359,30 +791,24 @@ class FormulaEditorWidget(QWidget):
                     color="#264f78", alpha=0.55, zorder=0
                 )
                 self.canvas.draw()
-        except Exception:
+        else:
+            self._apply_canvas_height(74)
             self.text_artist = None
-            self.ax.clear()
-            self.ax.set_facecolor("#1e1e1e")
-            self.ax.axis("off")
+            readable = (
+                self._strip_cursor_only(raw_latex)
+                .replace("[]", "[  ]")
+                .replace(r"\left\{", "{")
+                .replace(r"\right.", "")
+                .replace("\\\\", "  |  ")
+            )
             self.ax.text(
-                0.03, 0.5, raw_latex,
-                color="#ffb86c", fontsize=14, family="Consolas",
+                0.03, 0.5, readable,
+                color="#e5e7eb", fontsize=14, family="Malgun Gothic",
                 va="center", ha="left", transform=self.ax.transAxes,
                 parse_math=False
             )
             self.canvas.draw_idle()
-            self.text_artist = None
-            # 괄호 닫힘 전 중간 입력 상태 등에서 mathtext 파싱이 일시 실패할 때의 안전 폴백
-            self.ax.clear()
-            self.ax.set_facecolor("#1e1e1e")
-            self.ax.axis("off")
-            self.ax.text(
-                0.03, 0.5, raw_latex,
-                color="#ffb86c", fontsize=14, family="Consolas",
-                va="center", ha="left", transform=self.ax.transAxes,
-                parse_math=False
-            )
-            self.canvas.draw_idle()
+
     # eventFilter: Qt가 Ctrl+A / Ctrl+C 단축키를 가로채지 못하도록 최우선 확보
     def eventFilter(self, obj, event):
         if obj is self and event.type() == QEvent.Type.ShortcutOverride:
@@ -400,6 +826,10 @@ class FormulaEditorWidget(QWidget):
         return super().eventFilter(obj, event)
 
     def _handle_key_event(self, event):
+        if self.read_only:
+            return
+        if self._override_latex is not None:
+            self._override_latex = None
         key = event.key()
         mods = event.modifiers()
 
@@ -437,23 +867,28 @@ class FormulaEditorWidget(QWidget):
                 self.is_all_selected = False
 
         if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            out_buf = ctypes.create_string_buffer(1024)
-            ok = self.dll.editor_to_plain_expr(self.ed_state, out_buf, len(out_buf))
+            ok, res = self.try_get_plain_expr()
             if ok:
-                plain_expr = out_buf.value.decode("utf-8", errors="replace")
-                self.formulaConfirmed.emit(plain_expr)
+                self.set_warning(False)
+                self.formulaConfirmed.emit(res)
             else:
-                QMessageBox.warning(self, "빈칸 경고", "아직 채워지지 않은 빈칸(□)이 남아있습니다!")
+                self.set_warning(True)
+                self.incompleteSlot.emit(res)   # QMessageBox 제거, 커서/포커스 유지
+            return
+        
+        if key == Qt.Key.Key_Escape:
+            self.escapePressed.emit()
             return
 
-        if key == Qt.Key.Key_Escape:
-            self.reset_editor()
-            return
         if key == Qt.Key.Key_Backspace:
+            self.set_warning(False)
             self.dll.editor_handle_key(self.ed_state, ED_KEY_BACKSPACE)
+        elif key == Qt.Key.Key_Delete:
+            self.set_warning(False)
+            self.dll.editor_handle_key(self.ed_state, ED_KEY_DELETE)
         elif key == Qt.Key.Key_Left:
             self.dll.editor_handle_key(self.ed_state, ED_KEY_LEFT)
-        elif key == Qt.Key.Key_Right or key == Qt.Key.Key_Tab:
+        elif key == Qt.Key.Key_Right:
             self.dll.editor_handle_key(self.ed_state, ED_KEY_RIGHT)
         elif key == Qt.Key.Key_Up:
             self.dll.editor_handle_key(self.ed_state, ED_KEY_UP)
@@ -462,9 +897,11 @@ class FormulaEditorWidget(QWidget):
         else:
             text = event.text()
             if text and len(text) == 1 and 32 <= ord(text) <= 126:
+                self.set_warning(False)
                 self.dll.editor_insert_char(self.ed_state, text.encode("ascii"))
 
         self.refresh_preview()
+        self.textChanged.emit()
 
     def closeEvent(self, event):
         if self.ed_state:

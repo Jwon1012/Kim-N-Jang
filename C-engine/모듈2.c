@@ -48,6 +48,14 @@ double eval_ast(const ASTNode* node, double x)
         double L = eval_ast(node->left, x);
         double R = eval_ast(node->right, x);
 
+        if (strcmp(node->value, "<") == 0)  return (L < R) ? 1.0 : 0.0;
+        if (strcmp(node->value, ">") == 0)  return (L > R) ? 1.0 : 0.0;
+        if (strcmp(node->value, "<=") == 0) return (L <= R) ? 1.0 : 0.0;
+        if (strcmp(node->value, ">=") == 0) return (L >= R) ? 1.0 : 0.0;
+        if (strcmp(node->value, "==") == 0) return (fabs(L - R) < 1e-12) ? 1.0 : 0.0;
+        if (strcmp(node->value, "!=") == 0) return (fabs(L - R) >= 1e-12) ? 1.0 : 0.0;
+        if (strcmp(node->value, "&") == 0)  return (L != 0.0 && R != 0.0) ? 1.0 : 0.0;
+        if (strcmp(node->value, "|") == 0)  return (L != 0.0 || R != 0.0) ? 1.0 : 0.0;
         if (strcmp(node->value, "+") == 0) return L + R;
         if (strcmp(node->value, "-") == 0 || strcmp(node->value, "=") == 0) return L - R;
         if (strcmp(node->value, "*") == 0) return L * R;
@@ -71,6 +79,7 @@ double eval_ast(const ASTNode* node, double x)
         if (strcmp(fn, "log") == 0)  return (v <= 0.0) ? NAN : log10(v); //밑이 0인 로그는 존재할 수 없음
         if (strcmp(fn, "abs") == 0)  return fabs(v);
         if (strcmp(fn, "sqrt") == 0) return (v < 0.0) ? NAN : sqrt(v); //알맹이가 음수인 루트는 실수에선 존재할 수 없음
+       
         // 삼각함수 및 역수
         if (strcmp(fn, "sin") == 0)  return sin(v);
         if (strcmp(fn, "cos") == 0)  return cos(v);
@@ -124,8 +133,18 @@ double eval_ast(const ASTNode* node, double x)
             double b = eval_ast(node->args[1], x); //위끝
             return num_integrate(node->args[2], a, b, 1000);
         }
+        if (strcmp(op, "restrict") == 0 && node->arg_count == 2) {
+            double cond = eval_ast(node->args[1], x);
+            return (!isnan(cond) && cond != 0.0) ? eval_ast(node->args[0], x) : NAN;
+        }
+        if (strcmp(op, "piecewise") == 0 && node->arg_count >= 2) {
+            for (int i = 0; i + 1 < node->arg_count; i += 2) {
+                double cond = eval_ast(node->args[i + 1], x);
+                if (!isnan(cond) && cond != 0.0) return eval_ast(node->args[i], x);
+            }
+            return NAN;
+        }
     }
-
     return NAN;
 }
 

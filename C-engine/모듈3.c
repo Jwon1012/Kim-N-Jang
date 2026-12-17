@@ -10,6 +10,7 @@ static void push_keypoint(GraphKeyPoint* list, int* count, int max_count, KeyPoi
 static void check_direct_candidate(
     const ASTNode* f_root, const ASTNode* g_root, double x_cand, double x_min, 
     double x_max, GraphKeyPoint* out_points, int* count, int max_points);
+static bool is_true_root_or_tangent(const ASTNode* f, const ASTNode* g, double root, int mode);
 static bool is_valid_period(const ASTNode* root, double p);
 static double reduce_to_minimal_period(const ASTNode* root, double p);
 static void push_asymptote_record(
@@ -553,12 +554,12 @@ static void check_direct_candidate(
 ) {
     if (x_cand < x_min || x_cand > x_max) return;
 
-    // X절편 검증: f(x) == 0
-    if (fabs(eval_target_func(f_root, NULL, x_cand, 0)) < 1e-11) {
+    // X절편 검증
+    if (is_true_root_or_tangent(f_root, NULL, x_cand, 0)) {
         push_keypoint(out_points, count, max_points, KP_X_INTERCEPT, x_cand, 0.0);
     }
 
-    // 극점 검증: f'(x) == 0 (2계 도함수로 극대/극소 판별)
+    // 극점 검증
     if (fabs(eval_target_func(f_root, NULL, x_cand, 1)) < 1e-11) {
         double y_ext = eval_ast(f_root, x_cand);
         double d2 = eval_target_func(f_root, NULL, x_cand, 2);
@@ -568,9 +569,32 @@ static void check_direct_candidate(
         }
     }
 
-    // 교점 검증: f(x) - g(x) == 0
-    if (g_root && fabs(eval_target_func(f_root, g_root, x_cand, 3)) < 1e-11) {
-        push_keypoint(out_points, count, max_points, KP_INTERSECTION, x_cand, eval_ast(f_root, x_cand));}
+    // 교점 검증
+    if (g_root && is_true_root_or_tangent(f_root, g_root, x_cand, 3)) {
+        push_keypoint(out_points, count, max_points, KP_INTERSECTION, x_cand, eval_ast(f_root, x_cand));
+    }
+}
+
+// h(x)가 root에서 실제로 x축(또는 g(x))을 관통하거나, 국소 극값으로 스치며 접하는지 검증
+static bool is_true_root_or_tangent(const ASTNode* f, const ASTNode* g, double root, int mode) {
+    double y0 = eval_target_func(f, g, root, mode);
+    if (!isfinite(y0) || fabs(y0) > 1e-7) return false;
+
+    const double eps = 1e-4;
+    double yl = eval_target_func(f, g, root - eps, mode);
+    double yr = eval_target_func(f, g, root + eps, mode);
+    if (!isfinite(yl) || !isfinite(yr)) return false;
+
+    // 1) 부호가 반대로 바뀌며 관통하는 일반 근 (점근선 위에서는 절대 발생 안 함)
+    if (yl * yr < 0.0 && fabs(yl) < 1.0 && fabs(yr) < 1.0) return true;
+
+    // 2) y = x^2 처럼 한쪽에서 내려와 0을 찍고 다시 올라가는 진짜 접점 (양옆이 0보다 유의미하게 커야 함)
+    if (fabs(y0) < 1e-11 && fabs(yl) > 1e-9 && fabs(yr) > 1e-9 && (yl * yr > 0.0) &&
+        fabs(yl) > fabs(y0) * 100.0 && fabs(yr) > fabs(y0) * 100.0) {
+        return true;
+    }
+
+    return false;
 }
 
 // 주기 존재여부 확인 함수
@@ -714,15 +738,15 @@ int extract_graph_keypoints(
             push_keypoint(out_points, &count, max_points, KP_Y_INTERCEPT, 0.0, y0);}
     }
 
-    // 2A. 소수 첫째 자리(0.1 단위) 유리수 근 우선 검증 (초월방정식 2^x = x + 2 등의 유리수 해 보호)
-    int k_start = (int)ceil(x_min * 10.0); 
-    int k_end = (int)floor(x_max * 10.0); //e.g. 현재 화면이 [-0.5,0.5]면 k가 -50, -49, ..., 49, 50씩 대입
+    // 2A. 소수 첫째 자리(0.1 단위) 유리수 근 우선 검증
+    int k_start = (int)ceil(x_min * 10.0);
+    int k_end = (int)floor(x_max * 10.0);
     for (int k = k_start; k <= k_end; k++) {
         double x_cand = k / 10.0;
-        if (fabs(eval_target_func(f_root, NULL, x_cand, 0)) < 1e-11) {
+        if (is_true_root_or_tangent(f_root, NULL, x_cand, 0)) {
             push_keypoint(out_points, &count, max_points, KP_X_INTERCEPT, x_cand, 0.0);
         }
-        if (g_root && fabs(eval_target_func(f_root, g_root, x_cand, 3)) < 1e-11) {
+        if (g_root && is_true_root_or_tangent(f_root, g_root, x_cand, 3)) {
             push_keypoint(out_points, &count, max_points, KP_INTERSECTION, x_cand, eval_ast(f_root, x_cand));
         }
     }
@@ -820,7 +844,7 @@ int extract_graph_keypoints(
                 }
             }
             // 2) 접하는 교점 (h'(a)*h'(b) <= 0 이면서 h(rx) ≈ 0)
-            else if (isfinite(dh_a) && isfinite(dh_b) && (dh_a * dh_b <= 0.0)) {
+            else if (isfinite(dh_a) && isfinite(dh_b) && (dh_a * dh_b < 0.0)) {
                 double lo = a, hi = b;
                 for (int it = 0; it < 50; it++) {
                     double mid = 0.5 * (lo + hi);
@@ -832,10 +856,9 @@ int extract_graph_keypoints(
                 double rx = 0.5 * (lo + hi);
                 double snap = round(rx * 10.0) / 10.0;
                 if (fabs(rx - snap) < 1e-6) rx = snap;
-                double fy = eval_ast(f_root, rx);
-                double gy = eval_ast(g_root, rx);
-                if (isfinite(fy) && isfinite(gy) && fabs(fy - gy) < 1e-5) {
-                    push_keypoint(out_points, &count, max_points, KP_INTERSECTION, rx, fy);
+
+                if (is_true_root_or_tangent(f_root, g_root, rx, 3)) {
+                    push_keypoint(out_points, &count, max_points, KP_INTERSECTION, rx, eval_ast(f_root, rx));
                 }
             }
         }

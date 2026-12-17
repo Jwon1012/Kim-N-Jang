@@ -40,7 +40,7 @@ const KeywordSpec KEYWORD_TABLE[] = {
     { "cosh",      NODE_FUNCTION,   1, 1},
     { "tanh",      NODE_FUNCTION,   1, 1},
     { "sqrt",      NODE_FUNCTION,   1, 1}, //제곱근 (0.5제곱으로 작성해도 무관)
-    {"gamma", NODE_FUNCTION,    1, 1}, //팩토리얼 함수
+    {"Gamma", NODE_FUNCTION,    1, 1}, //팩토리얼 함수
 
     // [2] 다중 인자 함수 및 대형 수학 연산자 (expected_args >= 2)
     { "frac",      NODE_SPECIAL_OP, 2, 2 }, // args[0]: 분자, args[1]: 분모
@@ -49,6 +49,7 @@ const KeywordSpec KEYWORD_TABLE[] = {
     { "diff",      NODE_SPECIAL_OP, 3 , 3}, // args[0]: 피미분식, args[1]: 변수, args[2]: 미분횟수 (라이프니츠)
     { "lim",       NODE_SPECIAL_OP,3, 3 }, 
     { "sum",       NODE_SPECIAL_OP, 4, 4 },
+    { "prod",       NODE_SPECIAL_OP, 4, 4 },
     { "int",       NODE_SPECIAL_OP, 4, 4 }, 
     { "piecewise", NODE_SPECIAL_OP, 2, 8 },  // args[0]: 아래끝, args[1]: 위끝, args[2]: 피적분함수, args[3]: 적분변수
     { "restrict", NODE_SPECIAL_OP, 2, 2 }  // args[0]: 아래끝, args[1]: 위끝, args[2]: 피적분함수, args[3]: 적분변수
@@ -72,7 +73,8 @@ static int is_keyword(const char* str) { return find_keyword(str) != NULL; }
 //parse_additive -> parse_comparison -> parse_expression
 static ASTNode* parse_comparison(Parser* p);
 static ASTNode* parse_additive(Parser* p);
-
+static ASTNode* parse_unary(Parser* p);
+static ASTNode* parse_power(Parser* p);
 static void append_str(char* out_buf, size_t max_len, const char* str);
 #pragma endregion
 
@@ -299,21 +301,6 @@ static ASTNode* parse_factor(Parser* p)
     Token* t = peek(p);
     if (t == NULL || t->type == TOKEN_EOF) return NULL;
 
-    // (0) 단항 부호 (+x, -x) 처리
-    if (t->type == TOKEN_OPERATOR && (strcmp(t->text, "-") == 0 || strcmp(t->text, "+") == 0))
-    {
-        Token* op = advance(p);
-        ASTNode* operand = parse_factor(p);
-        if (strcmp(op->text, "+") == 0)
-        {
-            return operand; // +x는 x와 동일
-        }
-        ASTNode* neg_node = create_ast_node(NODE_BINARY_OP, "-");
-        neg_node->left = NULL; neg_node->right = operand;
-        // 단항 마이너스 표시 (left가 NULL)
-        return neg_node;
-    }
-
     // (1) 여는 괄호 '(' 처리
     if (t->type == TOKEN_LPAREN)
     {
@@ -358,7 +345,7 @@ static ASTNode* parse_factor(Parser* p)
         {
             if (spec->type == NODE_FUNCTION)
             {
-                ASTNode* arg_expr = parse_factor(p);
+                ASTNode* arg_expr = parse_unary(p);
                 node->left = arg_expr;
                 if (arg_expr != NULL) node->args[node->arg_count++] = arg_expr;
             }
@@ -406,17 +393,36 @@ static ASTNode* parse_factor(Parser* p)
 }
 
 // 2. [우선순위 3] 거듭제곱 연산자 ( ^ ) 처리 (우결합: 2^3^2 -> 2^(3^2))
+static ASTNode* parse_unary(Parser* p)
+{
+    Token* t = peek(p);
+    if (t != NULL && t->type == TOKEN_OPERATOR &&
+        (strcmp(t->text, "-") == 0 || strcmp(t->text, "+") == 0))
+    {
+        Token* op = advance(p);
+        ASTNode* operand = parse_unary(p); // -x^2 -> -(x^2), --x -> -(-x)
+        if (strcmp(op->text, "+") == 0) return operand;
+
+        ASTNode* neg_node = create_ast_node(NODE_BINARY_OP, "-");
+        neg_node->left = NULL;
+        neg_node->right = operand;
+        return neg_node;
+    }
+    return parse_power(p);
+}
+
 static ASTNode* parse_power(Parser* p)
 {
-    ASTNode* left = parse_factor(p);
-
+    ASTNode* left = parse_factor(p); // 밑에는 단항 부호가 오지 않음
     Token* t = peek(p);
     if (t != NULL && t->type == TOKEN_OPERATOR && strcmp(t->text, "^") == 0)
     {
-        advance(p); // '^' 넘기기
-        ASTNode* right = parse_power(p); // 우결합을 위해 자기 자신 재귀 호출
+        advance(p);
+        ASTNode* right = parse_unary(p); // 지수부(예: 2^-x)는 단항 부호 허용
         ASTNode* op_node = create_ast_node(NODE_BINARY_OP, "^");
-        op_node->left = left; op_node->right = right; return op_node;
+        op_node->left = left;
+        op_node->right = right;
+        return op_node;
     }
     return left;
 }
@@ -424,7 +430,7 @@ static ASTNode* parse_power(Parser* p)
 // 3. [우선순위 2] 곱셈 및 나눗셈 연산자 ( * , / ) 및 암묵적 곱셈 (2x, 2sin(x)) 처리
 static ASTNode* parse_term(Parser* p)
 {
-    ASTNode* left = parse_power(p);
+    ASTNode* left = parse_unary(p);
 
     Token* t = peek(p);
     while (t != NULL)
@@ -433,7 +439,7 @@ static ASTNode* parse_term(Parser* p)
         if (t->type == TOKEN_OPERATOR && (strcmp(t->text, "*") == 0 || strcmp(t->text, "/") == 0))
         {
             Token* op_token = advance(p);
-            ASTNode* right = parse_power(p);
+            ASTNode* right = parse_unary(p);
 
             ASTNode* op_node = create_ast_node(NODE_BINARY_OP, op_token->text);
             op_node->left = left;
@@ -443,7 +449,7 @@ static ASTNode* parse_term(Parser* p)
         // 암묵적 곱셈: 숫자/변수/괄호 바로 뒤에 변수, 함수, 여는 괄호가 올 때 (예: 2x, 3sin(x))
         else if (t->type == TOKEN_VARIABLE || t->type == TOKEN_KEYWORD || t->type == TOKEN_LPAREN)
         {
-            ASTNode* right = parse_power(p);
+            ASTNode* right = parse_unary(p);
             ASTNode* op_node = create_ast_node(NODE_BINARY_OP, "*");
             op_node->left = left; op_node->right = right;
             left = op_node;
@@ -787,6 +793,17 @@ void ast_to_latex(const ASTNode* node, char* out_buf, size_t max_len)
         else if (strcmp(node->value, "sum") == 0 && node->arg_count == 4) 
         {
             append_str(out_buf, max_len, "\\sum_{");
+            ast_to_latex(node->args[0], out_buf, max_len);
+            append_str(out_buf, max_len, "=");
+            ast_to_latex(node->args[1], out_buf, max_len);
+            append_str(out_buf, max_len, "}^{");
+            ast_to_latex(node->args[2], out_buf, max_len);
+            append_str(out_buf, max_len, "} ");
+            ast_to_latex(node->args[3], out_buf, max_len);
+        }
+        else if (strcmp(node->value, "prod") == 0 && node->arg_count == 4)
+        {
+            append_str(out_buf, max_len, "\\prod_{");
             ast_to_latex(node->args[0], out_buf, max_len);
             append_str(out_buf, max_len, "=");
             ast_to_latex(node->args[1], out_buf, max_len);

@@ -19,7 +19,7 @@ static void print_help(void)
     printf("    - indef_int(피적분식, 변수)      : 부정적분\n");
     printf("    - diff(피미분식, 변수, 차수)     : 라이프니츠 미분\n");
     printf("    - lim(변수, 목표값, 식)          : 극한 (예: lim(x, inf, 1/x))\n");
-    printf("    - sum(변수, 시작값, 끝값, 식)    : 시그마 합 (예: sum(k, 1, n, k^2))\n");
+    printf("    - sum(변수, 시작값, 끝값, 식)    : 시그마 합, sum 대신 prod를 쓰면 곱 (예: sum(k, 1, n, k^2))\n");
     printf("    - int(아래끝, 위끝, 식, 변수)    : 정적분 (예: int(0, pi, sin(x), x))\n");
     printf("    - abs(식)                      : 절댓값 함수 (예: abs(-4) => 4, abs(x) => |x|\n");
     printf("=======================================================================\n");
