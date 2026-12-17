@@ -9,6 +9,7 @@ from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QLineEdit, QFrame, QMessageBox
 )
+from PyQt6.QtGui import QFont
 from matplotlib.path import Path as MplPath
 from matplotlib.patches import PathPatch
 from matplotlib.transforms import Bbox
@@ -708,7 +709,7 @@ class FormulaEditorWidget(QWidget):
                 if not drawn_row:
                     t_fb = self.ax.text(
                         row_x, y_pos, r_raw.replace("|", "").replace("[]", "[  ]"),
-                        color="#e5e7eb", fontsize=font_sz - 2, family="Malgun Gothic",
+                        color="#e5e7eb", fontsize=font_sz - 2, family=["Consolas", "DejaVu Sans Mono", "Malgun Gothic"],
                         va="center", ha="left", transform=self.ax.transAxes,
                         parse_math=False
                     )
@@ -798,10 +799,14 @@ class FormulaEditorWidget(QWidget):
                 .replace(r"\left\{", "{")
                 .replace(r"\right.", "")
                 .replace("\\\\", "  |  ")
+                .replace(r"\leq", "≤").replace(r"\le", "≤")
+                .replace(r"\geq", "≥").replace(r"\ge", "≥")
+                .replace(r"\neq", "≠")
+                .replace(r"\quad", "  ")
             )
             self.ax.text(
                 0.03, 0.5, readable,
-                color="#e5e7eb", fontsize=14, family="Malgun Gothic",
+                color="#e5e7eb", fontsize=14, family=["Consolas", "DejaVu Sans Mono", "Malgun Gothic"],
                 va="center", ha="left", transform=self.ax.transAxes,
                 parse_math=False
             )
@@ -937,6 +942,12 @@ class Module5BSandboxWindow(QMainWindow):
         self.raw_latex_box = QLineEdit()
         self.raw_latex_box.setReadOnly(True)
         self.raw_latex_box.setPlaceholderText("실시간 생성 LaTeX 문자열이 여기에 표시됩니다.")
+
+        mono = QFont()
+        mono.setFamilies(["Consolas", "DejaVu Sans Mono", "Malgun Gothic"])
+        mono.setPointSize(9)
+        self.raw_latex_box.setFont(mono)
+
         layout.addWidget(self.raw_latex_box)
 
         self.plain_expr_box = QLineEdit()

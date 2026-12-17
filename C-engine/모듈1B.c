@@ -108,7 +108,7 @@ static const StructCmdSpec STRUCT_CMD_TABLE[] = {
     { "sqrt",      ED_NODE_SQRT,      1 },
     { "nthroot",   ED_NODE_NTHROOT,   2 },
     { "abs",       ED_NODE_ABS,       1 },
-    { "inv",       ED_NODE_INV,       1 },
+    //{ "inv",       ED_NODE_INV,       1 },
     { "logbase",   ED_NODE_LOGBASE,   2 },
     { "indef_int", ED_NODE_INDEF_INT, 2 },
     { "diff",      ED_NODE_DIFF,      3 },
